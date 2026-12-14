@@ -1,8 +1,9 @@
 // ============================================================================
 // 毛发 · 风场
 // ----------------------------------------------------------------------------
-// 基础风向量之上叠加逐发丝的阵风（低频摆动）与小幅湍流扰动。越靠近发丝
-// 尖端受风影响越大，使发梢有轻柔飘动而发根保持贴伏。
+// 基础风向量之上叠加两组低频阵风与小幅湍流扰动。越靠近发丝尖端受风越大；
+// 底绒受风系数低（贴伏），毛尖受风系数高（轻摆）。所有量在采样时按
+// windScale 缩放，避免在求解循环里重复构造对象。
 // ============================================================================
 
 export class HairWind {
@@ -15,22 +16,25 @@ export class HairWind {
   }
 
   /**
-   * 采样某根发丝在某一节点高度的风向量
+   * 采样某根发丝在某一节点高度的风向量，写入 out 复用数组，避免逐节点分配。
    * @param {number} seed 发丝随机种子
    * @param {number} time 全局时间
    * @param {number} tipBias 0 发根 ~ 1 发梢
-   * @returns {number[]} 风向量
+   * @param {number} windScale 分层受风系数（底绒小、毛尖大）
+   * @param {number[]} out 复用输出向量
    */
-  sample(seed, time, tipBias) {
-    const gust = 0.35 + Math.sin(time * 2.1 + seed) * 0.25
+  sample(seed, time, tipBias, windScale, out) {
+    // 两组低频阵风错开相位，避免整根发丝同步摆动
+    const gustA = 0.30 + Math.sin(time * 2.1 + seed) * 0.22
+    const gustB = 0.18 + Math.sin(time * 1.1 + seed * 1.7) * 0.14
     const tx = Math.sin(time * 1.7 + seed) * 0.12
     const ty = Math.sin(time * 1.3 + seed * 2) * 0.10
     const tz = Math.cos(time * 1.5 + seed) * 0.12
     const b = this.base
-    return [
-      (b[0] + tx) * gust * tipBias,
-      (b[1] + ty) * gust * tipBias,
-      (b[2] + tz) * gust * tipBias
-    ]
+    // 发梢受风权重由 tipBias 控制，再叠加分层 windScale
+    const amp = (gustA + gustB) * tipBias * windScale
+    out[0] = (b[0] * windScale + tx) * amp
+    out[1] = (b[1] * windScale + ty) * amp
+    out[2] = (b[2] * windScale + tz) * amp
   }
 }

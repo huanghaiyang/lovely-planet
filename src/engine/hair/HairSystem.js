@@ -1,14 +1,17 @@
 // ============================================================================
-// 软体毛发系统 · 渲染门面
+// 软体毛发系统 · 渲染门面（双层绒面）
 // ----------------------------------------------------------------------------
-// 持有质点布局、风场与求解核心；把每帧求解出的发丝节点写入 LineSegments
-// 缓冲，并生成根→尖的奶白渐变。公共接口保持不变：group / setWind /
-// update / dispose。质点见 particles.js，约束见 constraints.js，
-// 风场见 wind.js，积分求解见 solver.js。
+// 持有质点布局、风场与求解核心；每帧把求解出的发丝节点写入两层
+// LineSegments 缓冲：UNDER 短密底绒（高不透明度、偏深饱和）填充轮廓，
+// TIP 细长毛尖（低不透明度、偏奶白提亮）表现发梢层次。公共接口保持不变：
+// group / setWind / update / dispose。质点见 particles.js，约束见
+// constraints.js，风场见 wind.js，积分求解见 solver.js。
 // ============================================================================
 import * as THREE from 'three'
 import { surfaceRadius, surfaceColor } from '../../planet/sphereSurface.js'
-import { STRANDS, NODES, HairParticles } from './particles.js'
+import {
+  STRANDS, NODES, UNDER_STRANDS, LAYER_UNDER, HairParticles
+} from './particles.js'
 import { HairWind } from './wind.js'
 import { HairSolverCore } from './solver.js'
 
@@ -22,20 +25,36 @@ export class HairSystem {
 
     this.particles.seedSurface(surfaceRadius, surfaceColor)
 
-    const segs = STRANDS * (NODES - 1)
+    this._layers = [
+      this._buildLayer(0, UNDER_STRANDS, LAYER_UNDER),
+      this._buildLayer(UNDER_STRANDS, STRANDS, 1)
+    ]
+  }
+
+  /** 构建某一层的 LineSegments 几何体与材质 */
+  _buildLayer(start, count, layer) {
+    const segs = count * (NODES - 1)
     const posArr = new Float32Array(segs * 2 * 3)
     const colArr = new Float32Array(segs * 2 * 3)
-    this._fillColors(colArr)
 
-    this.geometry = new THREE.BufferGeometry()
-    this.geometry.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
-    this.geometry.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
-    this.material = new THREE.LineBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
+    geometry.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
+
+    const isUnder = layer === LAYER_UNDER
+    const material = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: isUnder ? 0.85 : 0.72,
+      depthWrite: false
     })
-    this.lines = new THREE.LineSegments(this.geometry, this.material)
-    this.lines.frustumCulled = false
-    this.group.add(this.lines)
+
+    const lines = new THREE.LineSegments(geometry, material)
+    lines.frustumCulled = false
+    this.group.add(lines)
+
+    this._fillColors(colArr, start, count, isUnder)
+    return { start, count, lines, geometry, material, isUnder }
   }
 
   setWind(x, y, z) {
@@ -45,38 +64,55 @@ export class HairSystem {
   update(dt) {
     this.time += dt
     this.solver.step(dt, this.time, surfaceRadius)
-    this._writePositions()
-    this.geometry.attributes.position.needsUpdate = true
+    for (const layer of this._layers) this._writePositions(layer)
   }
 
-  /** 根 → 中 → 尖逐级向奶白提亮 */
-  _fillColors(colArr) {
+  /**
+   * 根 → 中 → 尖渐变：底绒偏深饱和，毛尖向奶白/浅黄提亮。
+   * 颜色按层在初始化时一次性写入（不随帧变化）。
+   */
+  _fillColors(colArr, start, count, isUnder) {
     const baseC = new THREE.Color()
-    const white = new THREE.Color(0xffffff)
-    for (let i = 0; i < STRANDS; i++) {
+    const white = new THREE.Color(0xfff8f0)
+    const deep = new THREE.Color(0x5fc74e)
+
+    for (let k = 0; k < count; k++) {
+      const i = start + k
       const ro = i * 3
       baseC.setRGB(
         this.particles.baseCol[ro],
         this.particles.baseCol[ro + 1],
         this.particles.baseCol[ro + 2]
       )
+
       for (let j = 0; j < NODES - 1; j++) {
-        const v = (i * (NODES - 1) + j) * 6
+        const v = (k * (NODES - 1) + j) * 6
         const f0 = j / (NODES - 1)
         const f1 = (j + 1) / (NODES - 1)
-        const c0 = baseC.clone().lerp(white, 0.10 + 0.16 * f0).offsetHSL(0, -0.02 * f0, 0.05 * f0)
-        const c1 = baseC.clone().lerp(white, 0.10 + 0.16 * f1).offsetHSL(0, -0.02 * f1, 0.05 * f1)
+
+        let c0, c1
+        if (isUnder) {
+          // 底绒：根部略压深，发梢轻提，整体保留地形色
+          c0 = baseC.clone().lerp(deep, (1 - f0) * 0.18).lerp(white, 0.06 + 0.10 * f0)
+          c1 = baseC.clone().lerp(deep, (1 - f1) * 0.18).lerp(white, 0.06 + 0.10 * f1)
+        } else {
+          // 毛尖：向奶白过渡更明显，带一点暖黄高光
+          c0 = baseC.clone().lerp(white, 0.16 + 0.26 * f0).offsetHSL(0, -0.02 * f0, 0.06 * f0)
+          c1 = baseC.clone().lerp(white, 0.16 + 0.26 * f1).offsetHSL(0, -0.02 * f1, 0.06 * f1)
+        }
+
         colArr[v] = c0.r; colArr[v + 1] = c0.g; colArr[v + 2] = c0.b
         colArr[v + 3] = c1.r; colArr[v + 4] = c1.g; colArr[v + 5] = c1.b
       }
     }
   }
 
-  _writePositions() {
-    const out = this.geometry.attributes.position.array
+  _writePositions(layer) {
+    const out = layer.geometry.attributes.position.array
     const pos = this.particles.pos
     let v = 0
-    for (let i = 0; i < STRANDS; i++) {
+    for (let k = 0; k < layer.count; k++) {
+      const i = layer.start + k
       for (let j = 0; j < NODES - 1; j++) {
         const a = (i * NODES + j) * 3
         const b = (i * NODES + j + 1) * 3
@@ -84,10 +120,13 @@ export class HairSystem {
         out[v++] = pos[b]; out[v++] = pos[b + 1]; out[v++] = pos[b + 2]
       }
     }
+    layer.geometry.attributes.position.needsUpdate = true
   }
 
   dispose() {
-    this.geometry.dispose()
-    this.material.dispose()
+    for (const layer of this._layers) {
+      layer.geometry.dispose()
+      layer.material.dispose()
+    }
   }
 }

@@ -9,6 +9,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "phycheck": "node scripts/phycheck.mjs",
+    "haircheck": "node scripts/haircheck.mjs",
     "test:cpp": "g++ -std=c++17 -O2 -I cpp cpp/physics.cpp scripts/native_check.cpp -o scripts/native_check.exe && scripts/native_check.exe && del scripts/native_check.exe",
     "build:wasm": "cmake -S cpp -B cpp/build && cmake --build cpp/build --target lovely-physics"
   },
