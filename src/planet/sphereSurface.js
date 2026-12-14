@@ -10,10 +10,10 @@ export const PLANET_GRAVITY = 6.0 // 指向球心的重力加速度
 export const PALETTE = {
   sky: 0xbfe6ff,
   skyDeep: 0x9fd6ff,
-  blue: 0x7496e6,      // 参考图左侧矢车菊蓝绒丘
-  purple: 0xb89fd8,    // 参考图右侧薰衣草紫绒丘
-  grass: 0x96e971,     // 前景荧光草绿
-  grassDeep: 0x5fc74e, // 草坡背光深绿
+  blue: 0x82a0ec,      // 参考图左侧矢车菊蓝绒丘
+  purple: 0xc6aadd,    // 参考图右侧薰衣草紫绒丘
+  grass: 0x9de976,     // 前景荧光草绿
+  grassDeep: 0x63c953,  // 草坡背光深绿
   pink: 0xffc6dd,
   white: 0xfff8f0,
   lemon: 0xffef8a,

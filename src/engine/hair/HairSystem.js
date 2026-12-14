@@ -10,7 +10,7 @@
 import * as THREE from 'three'
 import { surfaceRadius, surfaceColor } from '../../planet/sphereSurface.js'
 import {
-  STRANDS, NODES, UNDER_STRANDS, LAYER_UNDER, HairParticles
+  STRANDS, NODES, UNDER_STRANDS, TIP_STRANDS, LAYER_UNDER, HairParticles
 } from './particles.js'
 import { HairWind } from './wind.js'
 import { HairSolverCore } from './solver.js'
@@ -27,7 +27,7 @@ export class HairSystem {
 
     this._layers = [
       this._buildLayer(0, UNDER_STRANDS, LAYER_UNDER),
-      this._buildLayer(UNDER_STRANDS, STRANDS, 1)
+      this._buildLayer(UNDER_STRANDS, TIP_STRANDS, 1)
     ]
   }
 

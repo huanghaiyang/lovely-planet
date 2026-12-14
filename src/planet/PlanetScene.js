@@ -17,7 +17,8 @@ import { WaterSolver } from '../engine/water/WaterSolver.js'
 import { CloudSolver } from '../engine/cloud/CloudSolver.js'
 import { WeatherSystem } from '../engine/weather/WeatherSystem.js'
 
-const SCALE = 0.1 // 表面物体尺寸 = 当前十分之一
+const SCALE = 0.1 // 表面小物体尺寸 = 当前十分之一
+const GHOST_SCALE = 0.30 // 小幽灵是画面主体，单独放大
 
 export class PlanetScene {
   constructor(canvas) {
@@ -51,11 +52,11 @@ export class PlanetScene {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
 
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(PALETTE.sky)
+    this.scene.background = this._makeSkyGradient()
     this.scene.fog = new THREE.Fog(PALETTE.sky, 12, 26)
 
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100)
-    this.camera.position.set(0, 2.0, 11.8)
+    this.camera.position.set(0, 1.5, 10.6)
     this.camera.lookAt(this.camTarget)
 
     const hemi = new THREE.HemisphereLight(PALETTE.skyDeep, PALETTE.grassDeep, 1.15)
@@ -82,7 +83,7 @@ export class PlanetScene {
     this.hair = new HairSystem()
     this.planetGroup.add(this.hair.group)
 
-    this.water = new WaterSolver([0.3, -0.4, 0.86], 1.4)
+    this.water = new WaterSolver([-0.55, -0.15, -0.82], 1.0)
     this.planetGroup.add(this.water.group)
 
     this.cloud = new CloudSolver()
@@ -109,20 +110,30 @@ export class PlanetScene {
     this.ghost = createJellyGhost()
     const dir = [0, 0.28, 0.96]
     const normal = placeOnSurface(this.ghost, dir, 0.18)
-    this.ghost.scale.setScalar(SCALE)
+    this.ghost.scale.setScalar(GHOST_SCALE)
+
+    // 站立朝向：+Y 对齐法线，+Z 前向取“指向相机”的切向投影
+    const up = normal.clone()
+    const toCam = this.camera.position.clone().sub(this.ghost.position)
+      .projectOnPlane(up).normalize()
+    if (toCam.lengthSq() < 1e-6) toCam.set(0, 0, 1)
+    const right = new THREE.Vector3().crossVectors(up, toCam).normalize()
+    const basis = new THREE.Matrix4().makeBasis(right, up, toCam)
+    this.ghost.quaternion.setFromRotationMatrix(basis)
+
     this.ghost.userData.normal = normal
     this.ghost.userData.basePos = this.ghost.position.clone()
+    this.ghost.userData.baseQuat = this.ghost.quaternion.clone()
     this.planetGroup.add(this.ghost)
     this.jellies.push(this.ghost.userData.jelly)
   }
 
   _buildFlowersAndBushes() {
+    // 参考图：左侧一簇粉雏菊，右侧一朵白雏菊，花心柠檬黄
     const flowerDirs = [
-      { dir: [-0.55, 0.05, 0.83], color: PALETTE.pink,  petals: 7 },
-      { dir: [-0.30, -0.15, 0.94], color: PALETTE.white, petals: 8 },
-      { dir: [ 0.55, 0.02, 0.83], color: PALETTE.white, petals: 8 },
-      { dir: [ 0.34, -0.18, 0.92], color: PALETTE.pink,  petals: 7 },
-      { dir: [-0.12, 0.45, 0.88], color: PALETTE.lemon, petals: 6 }
+      { dir: [-0.62, -0.05, 0.78], color: PALETTE.pink,  petals: 7 },
+      { dir: [-0.42, -0.22, 0.88], color: PALETTE.pink,  petals: 7 },
+      { dir: [ 0.60, -0.10, 0.79], color: PALETTE.white, petals: 8 }
     ]
     for (const f of flowerDirs) {
       const flower = createFlower(f.petals, f.color, PALETTE.lemon)
@@ -133,10 +144,10 @@ export class PlanetScene {
       this.decorations.push(flower)
     }
 
+    // 两团圆绿灌木，夹在左右山丘之间的中景
     const bushDirs = [
-      { dir: [ 0.30, 0.28, 0.91], r: 0.26 },
-      { dir: [-0.38, 0.22, 0.90], r: 0.22 },
-      { dir: [ 0.12, -0.30, 0.95], r: 0.20 }
+      { dir: [ 0.16, 0.20, 0.90], r: 0.20 },
+      { dir: [-0.14, 0.24, 0.91], r: 0.17 }
     ]
     for (const b of bushDirs) {
       const bush = createBush(b.r)
@@ -228,6 +239,23 @@ export class PlanetScene {
     this.physics.impulse(body.bodyIdx, impulse.x, impulse.y, impulse.z)
   }
 
+  /** 生成顶部天蓝、近地平线泛白的竖直渐变背景 */
+  _makeSkyGradient() {
+    const canvas = document.createElement('canvas')
+    canvas.width = 2
+    canvas.height = 256
+    const ctx = canvas.getContext('2d')
+    const grad = ctx.createLinearGradient(0, 0, 0, 256)
+    grad.addColorStop(0, '#9fd6ff')
+    grad.addColorStop(0.55, '#bfe6ff')
+    grad.addColorStop(1, '#e6f4ff')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, 2, 256)
+    const tex = new THREE.CanvasTexture(canvas)
+    tex.colorSpace = THREE.SRGBColorSpace
+    return tex
+  }
+
   _resize() {
     const w = this.canvas.clientWidth || window.innerWidth
     const h = this.canvas.clientHeight || window.innerHeight
@@ -276,11 +304,13 @@ export class PlanetScene {
     // 星球缓慢自转
     this.planetGroup.rotation.y += 0.05 * dt
 
-    // 果冻幽灵呼吸漂浮
+    // 果冻幽灵呼吸漂浮（保留基准朝向，只绕站立轴叠加小偏航）
     const g = this.ghost
     const bob = Math.sin(t * 1.6 + g.userData.phase) * 0.07
     g.position.copy(g.userData.basePos).addScaledVector(g.userData.normal, bob)
-    g.rotation.y = Math.sin(t * 0.5) * 0.15
+    const yaw = Math.sin(t * 0.5) * 0.15
+    g.quaternion.copy(g.userData.baseQuat)
+    g.rotateY(yaw)
 
     // 花朵轻摆
     for (const d of this.decorations) {
