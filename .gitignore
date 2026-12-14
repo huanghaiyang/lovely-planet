@@ -1,0 +1,17 @@
+# 依赖
+node_modules/
+
+# 构建产物
+dist/
+cpp/build/
+
+# 编译出的 WASM / 可执行文件
+public/wasm/*.wasm
+public/wasm/*.js
+*.exe
+
+# 日志与临时文件
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
