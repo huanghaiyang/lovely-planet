@@ -8,10 +8,10 @@
 import { STRANDS, NODES, LAYER_UNDER } from './particles.js'
 import { projectLength, clampAboveSurface } from './constraints.js'
 
-const GRAVITY = 1.4
-const DAMPING_UNDER = 6.2   // 底绒偏硬、回稳快
-const DAMPING_TIP = 4.6    // 毛尖偏软、摆动余韵更长
-const ITERATIONS = 2
+const GRAVITY = 0.12
+const DAMPING_UNDER = 9.0   // 底绒硬挺、回稳快，几乎不余摆
+const DAMPING_TIP = 7.0    // 毛尖阻尼高，摆动迅速收敛
+const ITERATIONS = 1
 
 export class HairSolverCore {
   constructor(particles, wind) {
@@ -33,26 +33,28 @@ export class HairSolverCore {
       const ws = windScale[i]
       const damping = layer[i] === LAYER_UNDER ? DAMPING_UNDER : DAMPING_TIP
 
+      // 风场每根发丝只采样一次（按中段权重），节点间按高度线性放大，
+      // 避免逐节点重复三角函数，降低求解开销。
+      this.wind.sample(seed[i], time, 1, ws, w)
+
       for (let j = 1; j < NODES; j++) {
         const o = (i * NODES + j) * 3
         const tipBias = j / (NODES - 1)
 
-        this.wind.sample(seed[i], time, tipBias, ws, w)
-
-        // 形状记忆弹簧（分层刚度）
+        // 形状记忆弹簧（高刚度：紧贴静止直线姿态，不弯曲）
         vel[o] += (rest[o] - pos[o]) * stiff * h
         vel[o + 1] += (rest[o + 1] - pos[o + 1]) * stiff * h
         vel[o + 2] += (rest[o + 2] - pos[o + 2]) * stiff * h
 
-        // 弱重力：指向球心，发根贴伏
+        // 弱重力：指向球心，保持贴伏
         vel[o] -= nx * GRAVITY * h
         vel[o + 1] -= ny * GRAVITY * h
         vel[o + 2] -= nz * GRAVITY * h
 
-        // 风扰（已按分层系数与节点高度缩放）
-        vel[o] += w[0] * h
-        vel[o + 1] += w[1] * h
-        vel[o + 2] += w[2] * h
+        // 风扰：仅在发梢轻微叠加，随风力随高度放大
+        vel[o] += w[0] * tipBias * h
+        vel[o + 1] += w[1] * tipBias * h
+        vel[o + 2] += w[2] * tipBias * h
 
         // 阻尼 + 半隐式积分
         const d = Math.max(0, 1 - damping * h)

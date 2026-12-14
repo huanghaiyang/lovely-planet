@@ -39,4 +39,15 @@ for (let i = 0; i < STRANDS; i++) {
 }
 if (rootDrift > 1e-4) throw new Error(`发根未固定：漂移 ${rootDrift}`)
 
-console.log(`HAIR_OK strands=${STRANDS} under=${under} tip=${tip} nodes=${NODES} posNan=${posNan} velNan=${velNan} rootDrift=${rootDrift.toFixed(6)}`)
+// 平直度：求解后节点应紧贴静止直线姿态，不允许明显弯曲
+let maxDev = 0
+for (let i = 0; i < STRANDS; i++) {
+  for (let j = 0; j < NODES; j++) {
+    const o = (i * NODES + j) * 3
+    const d = Math.abs(p.pos[o] - p.rest[o]) + Math.abs(p.pos[o+1] - p.rest[o+1]) + Math.abs(p.pos[o+2] - p.rest[o+2])
+    if (d > maxDev) maxDev = d
+  }
+}
+if (maxDev > 0.02) throw new Error(`绒毛弯曲过大：最大偏离 ${maxDev}`)
+
+console.log(`HAIR_OK strands=${STRANDS} under=${under} tip=${tip} nodes=${NODES} posNan=${posNan} velNan=${velNan} rootDrift=${rootDrift.toFixed(6)} maxDev=${maxDev.toFixed(5)}`)

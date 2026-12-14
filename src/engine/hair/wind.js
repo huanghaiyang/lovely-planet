@@ -24,12 +24,12 @@ export class HairWind {
    * @param {number[]} out 复用输出向量
    */
   sample(seed, time, tipBias, windScale, out) {
-    // 两组低频阵风错开相位，避免整根发丝同步摆动
-    const gustA = 0.30 + Math.sin(time * 2.1 + seed) * 0.22
-    const gustB = 0.18 + Math.sin(time * 1.1 + seed * 1.7) * 0.14
-    const tx = Math.sin(time * 1.7 + seed) * 0.12
-    const ty = Math.sin(time * 1.3 + seed * 2) * 0.10
-    const tz = Math.cos(time * 1.5 + seed) * 0.12
+    // 两组低频阵风错开相位；整体幅度压到很低，绒毛以直立为主、只留微动。
+    const gustA = 0.06 + Math.sin(time * 2.1 + seed) * 0.04
+    const gustB = 0.04 + Math.sin(time * 1.1 + seed * 1.7) * 0.03
+    const tx = Math.sin(time * 1.7 + seed) * 0.03
+    const ty = Math.sin(time * 1.3 + seed * 2) * 0.025
+    const tz = Math.cos(time * 1.5 + seed) * 0.03
     const b = this.base
     // 发梢受风权重由 tipBias 控制，再叠加分层 windScale
     const amp = (gustA + gustB) * tipBias * windScale

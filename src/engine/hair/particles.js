@@ -7,12 +7,12 @@
 // 静止姿态、节长与分层元数据；动态积分在 solver.js，约束在 constraints.js。
 // ============================================================================
 
-export const NODES = 5
+export const NODES = 4
 
 // 底绒：数量大、短、贴伏，负责把星球轮廓填成密实绒面
-export const UNDER_STRANDS = 9000
-// 毛尖：数量少、长、柔软，负责发梢层次与受风飘动
-export const TIP_STRANDS = 4500
+export const UNDER_STRANDS = 6000
+// 毛尖：数量少、略长，只做轻微层次，受风极小
+export const TIP_STRANDS = 2000
 export const STRANDS = UNDER_STRANDS + TIP_STRANDS
 
 // 层标识
@@ -42,8 +42,7 @@ export class HairParticles {
     // 分层元数据
     this.layer = new Uint8Array(STRANDS)
     this.stiffness = new Float32Array(STRANDS) // 形状记忆刚度系数
-    this.windScale = new Float32Array(STRANDS) // 受风系数
-    this.droop = new Float32Array(STRANDS)     // 沿法线下垂量
+    this.windScale = new Float32Array(STRANDS)  // 受风系数
 
     this.pos = new Float32Array(STRANDS * NODES * 3)
     this.vel = new Float32Array(STRANDS * NODES * 3)
@@ -94,45 +93,39 @@ export class HairParticles {
       const rx = (Math.random() - 0.5) * 2
       const ry = (Math.random() - 0.5) * 2
       const dir = [
-        n[0] + t1[0] * rx * 0.32 + t2[0] * ry * 0.32,
-        n[1] + t1[1] * rx * 0.32 + t2[1] * ry * 0.32,
-        n[2] + t1[2] * rx * 0.32 + t2[2] * ry * 0.32
+        n[0] + t1[0] * rx * 0.18 + t2[0] * ry * 0.18,
+        n[1] + t1[1] * rx * 0.18 + t2[1] * ry * 0.18,
+        n[2] + t1[2] * rx * 0.18 + t2[2] * ry * 0.18
       ]
       const dl = Math.hypot(dir[0], dir[1], dir[2]) || 1
       dir[0] /= dl; dir[1] /= dl; dir[2] /= dl
 
-      let len, stiffness, windScale, droop, bend
+      let len, stiffness, windScale
       if (layer === LAYER_UNDER) {
-        // 底绒：短、硬、贴伏，下垂小
-        len = 0.014 + Math.random() * 0.012
-        stiffness = 34.0
-        windScale = 0.35
-        droop = 0.08
-        bend = 1 - 0.08
+        // 底绒：短、硬、近乎直立，几乎不受风
+        len = 0.014 + Math.random() * 0.010
+        stiffness = 60.0
+        windScale = 0.06
       } else {
-        // 毛尖：长、软、受风明显，略向外蓬松
-        len = 0.030 + Math.random() * 0.018
-        stiffness = 21.0
-        windScale = 1.0
-        droop = 0.18
-        bend = 1 - 0.22
+        // 毛尖：略长、偏硬，仅留极轻微摆动
+        len = 0.026 + Math.random() * 0.012
+        stiffness = 45.0
+        windScale = 0.22
       }
       this.layer[i] = layer
       this.len[i] = len
       this.stiffness[i] = stiffness
       this.windScale[i] = windScale
-      this.droop[i] = droop
 
       const segLen = len / (NODES - 1)
 
       for (let j = 0; j < NODES; j++) {
         const o = (i * NODES + j) * 3
         const f = j / (NODES - 1)
-        // 发梢沿法线略微外展、略带下垂弧度
-        const out = 1 + f * bend
-        this.rest[o] = n[0] * rootR + dir[0] * len * f * out - n[0] * droop * f * f
-        this.rest[o + 1] = n[1] * rootR + dir[1] * len * f * out - n[1] * droop * f * f
-        this.rest[o + 2] = n[2] * rootR + dir[2] * len * f * out - n[2] * droop * f * f
+        // 直线姿态：沿方向均匀排布，不做外展或下垂弯曲
+        this.rest[o] = n[0] * rootR + dir[0] * len * f
+        this.rest[o + 1] = n[1] * rootR + dir[1] * len * f
+        this.rest[o + 2] = n[2] * rootR + dir[2] * len * f
         this.pos[o] = this.rest[o]
         this.pos[o + 1] = this.rest[o + 1]
         this.pos[o + 2] = this.rest[o + 2]
