@@ -1,13 +1,12 @@
 // ============================================================================
-// 球形星球网格：单位球按球面隆起位移顶点，顶点色做蓝/紫/草绿平滑渐变；
-// 基底为带 sheen 的毛绒物理材质，表面铺两层密集细锥短绒。
+// 球形星球基底网格：按球面隆起位移顶点，顶点色做蓝/紫/草绿平滑渐变；
+// 基底为带 sheen 的毛绒物理材质。发丝、水体、云、天气由对应引擎模块挂载。
 // 物理碰撞面与这里共用 sphereSurface 的高度函数。
 // ============================================================================
 import * as THREE from 'three'
 import { PLANET_RADIUS, surfaceHeight, surfaceColor } from '../sphereSurface.js'
-import { createFurInstances } from './furInstances.js'
 
-export function createPlanet() {
+export function createPlanetBase() {
   const group = new THREE.Group()
 
   const geo = new THREE.SphereGeometry(PLANET_RADIUS, 128, 96)
@@ -25,7 +24,6 @@ export function createPlanet() {
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
   geo.computeVertexNormals()
 
-  // 毛绒基底：sheen 模拟绒面柔光反射，高粗糙度避免塑料感
   const mat = new THREE.MeshPhysicalMaterial({
     vertexColors: true,
     roughness: 0.95,
@@ -38,8 +36,5 @@ export function createPlanet() {
   mesh.castShadow = true
   mesh.receiveShadow = true
   group.add(mesh)
-
-  // 两层密集短绒（底层密短 + 顶层疏长）
-  group.add(createFurInstances())
   return group
 }

@@ -1,41 +1,17 @@
 // ============================================================================
-// 发光圆润小幽灵：奶白半透明身体 + 柔光 + 豆豆眼 + 粉腮红，轻轻上下漂浮。
+// 果冻小幽灵：果冻软体团块 + 豆豆眼 / 粉腮红 / 微笑，保留治愈表情。
+// 软体形变由 JellyBody 驱动，面部随团块一起挤压拉伸。
 // ============================================================================
 import * as THREE from 'three'
 import { PALETTE } from './sphereSurface.js'
+import { JellyBody } from '../engine/jelly/JellyBody.js'
 
-export function createGhost() {
-  const group = new THREE.Group()
+export function createJellyGhost() {
   const R = 0.42
-
-  // 身体：圆润奶白小幽灵（球体略拉高，底边收进草坡）
-  const bodyGeo = new THREE.SphereGeometry(R, 32, 32)
-  bodyGeo.scale(1, 1.18, 1)
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: PALETTE.ghost,
-    roughness: 0.55,
-    metalness: 0,
-    emissive: PALETTE.white,
-    emissiveIntensity: 0.35,
-    transparent: true,
-    opacity: 0.98
+  const jelly = new JellyBody(R, PALETTE.ghost, {
+    emissive: PALETTE.white, emissiveIntensity: 0.25, softness: 0.05
   })
-  const body = new THREE.Mesh(bodyGeo, bodyMat)
-  body.position.y = 0.05
-  group.add(body)
-
-  // 外层柔光壳
-  const glow = new THREE.Mesh(
-    new THREE.SphereGeometry(R * 1.15, 24, 24),
-    new THREE.MeshBasicMaterial({
-      color: PALETTE.white,
-      transparent: true,
-      opacity: 0.18,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    })
-  )
-  group.add(glow)
+  const group = jelly.group
 
   // 眼睛
   const eyeGeo = new THREE.SphereGeometry(0.055, 16, 16)
@@ -57,7 +33,7 @@ export function createGhost() {
   cheekR.position.x = 0.22
   group.add(cheekL, cheekR)
 
-  // 嘴：小微笑（用一段细管）
+  // 微笑
   const mouthCurve = new THREE.QuadraticBezierCurve3(
     new THREE.Vector3(-0.07, -0.05, R * 0.86),
     new THREE.Vector3(0, -0.12, R * 0.9),
@@ -69,12 +45,12 @@ export function createGhost() {
   )
   group.add(mouth)
 
-  // 点光源，照亮周围草坡
+  // 点光源
   const light = new THREE.PointLight(PALETTE.white, 1.2, 4.5)
   light.position.set(0, 0.3, 0)
   group.add(light)
 
-  group.userData.baseY = 0
+  group.userData.jelly = jelly
   group.userData.phase = Math.random() * Math.PI * 2
   return group
 }

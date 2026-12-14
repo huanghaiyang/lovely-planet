@@ -1,16 +1,23 @@
 // ============================================================================
-// 球形迷你星球场景：星球网格、贴附表面的幽灵 / 雏菊 / 灌木、可交互物理绒球。
-// 渲染循环、Raycaster 点击抛起、物理状态同步、星球缓慢自转。
+// 球形迷你星球场景：星球基底、发丝毛发、果冻生物、水体 / 体积云 / 八区域天气，
+// 物理同步、点击抛起、缓慢自转。表面物体统一缩放为十分之一。
 // ============================================================================
 import * as THREE from 'three'
-import { createPlanet } from './fuzzy/planetSphere.js'
-import { createGhost } from './Ghost.js'
+import { createPlanetBase } from './fuzzy/planetSphere.js'
+import { createJellyGhost } from './JellyGhost.js'
+import { JellyBody } from '../engine/jelly/JellyBody.js'
 import { createFlower, createBush } from './Flower.js'
 import {
   PALETTE, PLANET_RADIUS, PLANET_GRAVITY,
   placeOnSurface, surfaceRadius, randomDir
 } from './sphereSurface.js'
 import { createPhysicsWorld } from '../physics/wasmBridge.js'
+import { HairSystem } from '../engine/hair/HairSystem.js'
+import { WaterSolver } from '../engine/water/WaterSolver.js'
+import { CloudSolver } from '../engine/cloud/CloudSolver.js'
+import { WeatherSystem } from '../engine/weather/WeatherSystem.js'
+
+const SCALE = 0.1 // 表面物体尺寸 = 当前十分之一
 
 export class PlanetScene {
   constructor(canvas) {
@@ -18,15 +25,18 @@ export class PlanetScene {
     this.interactives = []
     this.bodies = []
     this.decorations = []
+    this.jellies = []
     this.clock = new THREE.Clock()
     this.raycaster = new THREE.Raycaster()
     this.pointer = new THREE.Vector2()
-    // 缩放状态：相机绕目标点推拉，限制最近/最远
+
+    // 缩放状态
     this.camTarget = new THREE.Vector3(0, 0.2, 0)
     this.minDist = 4.5
     this.maxDist = 16
     this._activePointers = new Map()
     this._pinchDist = null
+
     this._onResize = this._resize.bind(this)
     this._onPointerDown = this._pointerDown.bind(this)
     this._onWheel = this._wheel.bind(this)
@@ -55,23 +65,35 @@ export class PlanetScene {
     sun.castShadow = true
     sun.shadow.mapSize.set(1024, 1024)
     this.scene.add(sun)
-    // 柔和补光，避免绒面出现死黑阴影
     const fill = new THREE.DirectionalLight(PALETTE.sky, 0.5)
     fill.position.set(-6, 3, 5)
     this.scene.add(fill)
 
-    // 物理世界：中心在球心，球面半径，指向球心的引力
+    // 物理世界：球心引力 + 球面碰撞
     this.physics = await createPhysicsWorld()
     this.physics.setPlanet([0, 0, 0], PLANET_RADIUS, PLANET_GRAVITY)
 
-    // 星球组：网格 + 表面装饰，随组缓慢自转
+    // 星球组
     this.planetGroup = new THREE.Group()
     this.scene.add(this.planetGroup)
-    this.planetGroup.add(createPlanet())
+    this.planetGroup.add(createPlanetBase())
 
-    this._buildGhost()
+    // 引擎模块：发丝、水体、云、天气
+    this.hair = new HairSystem()
+    this.planetGroup.add(this.hair.group)
+
+    this.water = new WaterSolver([0.3, -0.4, 0.86], 1.4)
+    this.planetGroup.add(this.water.group)
+
+    this.cloud = new CloudSolver()
+    this.scene.add(this.cloud.group)
+
+    this.weather = new WeatherSystem()
+    this.planetGroup.add(this.weather.group)
+
+    this._buildJellyGhost()
     this._buildFlowersAndBushes()
-    this._buildPhysicsBalls()
+    this._buildJellyBalls()
 
     window.addEventListener('resize', this._onResize)
     this.canvas.addEventListener('pointerdown', this._onPointerDown)
@@ -83,13 +105,15 @@ export class PlanetScene {
     window.__planet = this
   }
 
-  _buildGhost() {
-    this.ghost = createGhost()
+  _buildJellyGhost() {
+    this.ghost = createJellyGhost()
     const dir = [0, 0.28, 0.96]
     const normal = placeOnSurface(this.ghost, dir, 0.18)
+    this.ghost.scale.setScalar(SCALE)
     this.ghost.userData.normal = normal
     this.ghost.userData.basePos = this.ghost.position.clone()
     this.planetGroup.add(this.ghost)
+    this.jellies.push(this.ghost.userData.jelly)
   }
 
   _buildFlowersAndBushes() {
@@ -103,6 +127,7 @@ export class PlanetScene {
     for (const f of flowerDirs) {
       const flower = createFlower(f.petals, f.color, PALETTE.lemon)
       placeOnSurface(flower, f.dir, 0.05)
+      flower.scale.setScalar(SCALE)
       flower.rotation.y = Math.random() * Math.PI * 2
       this.planetGroup.add(flower)
       this.decorations.push(flower)
@@ -116,39 +141,34 @@ export class PlanetScene {
     for (const b of bushDirs) {
       const bush = createBush(b.r)
       placeOnSurface(bush, b.dir, 0.02)
+      bush.scale.setScalar(SCALE)
       this.planetGroup.add(bush)
     }
   }
 
-  _buildPhysicsBalls() {
+  _buildJellyBalls() {
     const colors = [PALETTE.pink, PALETTE.white, PALETTE.lemon, PALETTE.grass]
     for (let i = 0; i < 6; i++) {
       const dir = randomDir([0, 0.1, 1])
-      const radius = 0.1 + Math.random() * 0.05
+      const radius = (0.1 + Math.random() * 0.05) * SCALE
       const n = new THREE.Vector3(...dir).normalize()
       const r = surfaceRadius(dir) + radius
       const pos = n.clone().multiplyScalar(r)
 
-      const mesh = new THREE.Mesh(
-        new THREE.SphereGeometry(radius, 20, 20),
-        new THREE.MeshStandardMaterial({
-          color: colors[i % colors.length],
-          roughness: 0.95,
-          emissive: colors[i % colors.length],
-          emissiveIntensity: 0.08
-        })
-      )
-      mesh.position.copy(pos)
-      mesh.castShadow = true
-      this.scene.add(mesh)
+      const jelly = new JellyBody(radius, colors[i % colors.length], {
+        emissive: colors[i % colors.length], emissiveIntensity: 0.08
+      })
+      jelly.group.position.copy(pos)
+      this.scene.add(jelly.group)
 
       const bodyIdx = this.physics.addBody({
         px: pos.x, py: pos.y, pz: pos.z, radius,
         mass: 0.6, restitution: 0.25, friction: 0.8, tag: 2
       })
-      this.bodies.push({ mesh, bodyIdx, spawn: pos.clone(), normal: n.clone() })
-      this.interactives.push(mesh)
-      mesh.userData.bodyIdx = bodyIdx
+      this.bodies.push({ mesh: jelly.group, jelly, bodyIdx, spawn: pos.clone(), normal: n.clone() })
+      this.interactives.push(jelly.group)
+      jelly.group.userData.bodyIdx = bodyIdx
+      this.jellies.push(jelly)
     }
   }
 
@@ -157,7 +177,6 @@ export class PlanetScene {
     this._pick(e)
   }
 
-  // 沿相机到目标点的方向推拉缩放，钳制距离
   _dolly(factor) {
     const offset = this.camera.position.clone().sub(this.camTarget)
     const dist = Math.min(this.maxDist, Math.max(this.minDist, offset.length() * factor))
@@ -199,7 +218,6 @@ export class PlanetScene {
     const body = this.bodies.find(b => b.mesh === mesh)
     if (!body) return
 
-    // 沿球面法线向外抛起，再叠一个随机切向速度，让小球贴着球面滚出
     const n = mesh.position.clone().normalize()
     const tangent = new THREE.Vector3(
       Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5
@@ -228,30 +246,41 @@ export class PlanetScene {
 
     this.physics.step(dt)
 
-    // 同步刚体；飞出太远则回出生点
+    // 同步刚体 + 果冻速度形变
     const state = new Float32Array(this.bodies.length * 8)
     this.physics.exportState(state)
     this.bodies.forEach((b, i) => {
       const o = i * 8
       const px = state[o], py = state[o + 1], pz = state[o + 2]
+      const vx = state[o + 3], vy = state[o + 4], vz = state[o + 5]
       const dist = Math.hypot(px, py, pz)
       if (dist > PLANET_RADIUS * 4) {
         this.physics.resetBody(b.bodyIdx, b.spawn.x, b.spawn.y, b.spawn.z)
         b.mesh.position.copy(b.spawn)
+        b.jelly.setVelocity(0, 0, 0)
       } else {
         b.mesh.position.set(px, py, pz)
+        b.jelly.setVelocity(vx, vy, vz)
       }
+      b.jelly.update(dt, t)
     })
+
+    // 引擎模块更新
+    this.weather.update(dt, t)
+    this.cloud.setCoverage(this.weather.cloud)
+    this.cloud.update(dt, t)
+    this.hair.setWind(this.weather.wind.x, this.weather.wind.y, this.weather.wind.z)
+    this.hair.update(dt)
+    this.water.update(dt, t)
 
     // 星球缓慢自转
     this.planetGroup.rotation.y += 0.05 * dt
 
-    // 幽灵沿法线呼吸漂浮
+    // 果冻幽灵呼吸漂浮
     const g = this.ghost
     const bob = Math.sin(t * 1.6 + g.userData.phase) * 0.07
     g.position.copy(g.userData.basePos).addScaledVector(g.userData.normal, bob)
     g.rotation.y = Math.sin(t * 0.5) * 0.15
-    if (g.userData.head) g.userData.head.rotation.z = Math.sin(t * 1.6) * 0.05
 
     // 花朵轻摆
     for (const d of this.decorations) {
@@ -271,5 +300,9 @@ export class PlanetScene {
     this.canvas.removeEventListener('pointermove', this._onPointerMove)
     this.canvas.removeEventListener('pointerup', this._onPointerUp)
     this.canvas.removeEventListener('pointercancel', this._onPointerUp)
+    this.hair?.dispose()
+    this.water?.dispose()
+    this.cloud?.dispose()
+    this.weather?.dispose()
   }
 }
