@@ -16,21 +16,27 @@ import {
 } from './particles.js'
 import { HairSolverCore } from './solver.js'
 
+// 簇状态纹理为 CLUSTERS×2：第 0 行 RGB=线性偏移、A=可见性；第 1 行 RGB=弯曲向量
 const VERT = `
-attribute vec2 aDisp;
+attribute vec4 aDisp;
 uniform sampler2D uState;
 uniform float uClusters;
 varying vec3 vColor;
 varying float vDepth;
 void main() {
-  vec4 st = texture2D(uState, vec2((aDisp.x + 0.5) / uClusters, 0.5));
+  vec2 stUv = vec2((aDisp.x + 0.5) / uClusters, 0.25);
+  vec4 st = texture2D(uState, stUv);
   if (st.a < 0.5) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vColor = vec3(0.0);
     vDepth = 0.0;
     return;
   }
-  vec3 p = position + st.rgb * aDisp.y;
+  vec4 stBend = texture2D(uState, vec2((aDisp.x + 0.5) / uClusters, 0.75));
+  float sw = aDisp.y;
+  float f = aDisp.z;
+  // 直线静止姿态 + 线性偏移·f + 二次弯曲·f²（根固定、发梢位移最大）
+  vec3 p = position + st.rgb * (sw * f) + stBend.rgb * (sw * f * f * aDisp.w);
   vec4 mv = modelViewMatrix * vec4(p, 1.0);
   vDepth = -mv.z;
   vColor = color;
@@ -68,10 +74,13 @@ export class HairSystem {
     this.solver = new HairSolverCore(this.particles, wind)
     this.time = 0
 
-    // 簇状态纹理：RGB=簇偏移，A=可见性
-    this._state = new Float32Array(CLUSTERS * 4)
-    for (let c = 0; c < CLUSTERS; c++) this._state[c * 4 + 3] = 1
-    this._stateTex = new THREE.DataTexture(this._state, CLUSTERS, 1, THREE.RGBAFormat, THREE.FloatType)
+    // 簇状态纹理：第 0 行 RGB=簇线性偏移、A=可见性；第 1 行 RGB=簇弯曲向量
+    this._state = new Float32Array(CLUSTERS * 2 * 4)
+    for (let c = 0; c < CLUSTERS; c++) {
+      this._state[c * 4 + 3] = 1
+      this._state[(CLUSTERS + c) * 4 + 3] = 1
+    }
+    this._stateTex = new THREE.DataTexture(this._state, CLUSTERS, 2, THREE.RGBAFormat, THREE.FloatType)
     this._stateTex.magFilter = THREE.NearestFilter
     this._stateTex.minFilter = THREE.NearestFilter
     this._stateTex.generateMipmaps = false
@@ -103,12 +112,12 @@ export class HairSystem {
     const verts = segs * 2
     const posArr = new Float32Array(verts * 3)
     const colArr = new Float32Array(verts * 3)
-    const dispArr = new Float32Array(verts * 2)
+    const dispArr = new Float32Array(verts * 4)
 
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
     geometry.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
-    geometry.setAttribute('aDisp', new THREE.BufferAttribute(dispArr, 2))
+    geometry.setAttribute('aDisp', new THREE.BufferAttribute(dispArr, 4))
 
     const isUnder = layer === LAYER_UNDER
     const material = new THREE.ShaderMaterial({
@@ -144,14 +153,16 @@ export class HairSystem {
     // 2) 簇级风动求解（仅可见簇）
     this.solver.step(dt, time, this._vis)
 
-    // 3) 状态纹理写回
+    // 3) 状态纹理写回：第 0 行线性偏移 + 可见性，第 1 行弯曲向量
     const st = this._state
     const off = this.solver.offset
+    const bend = this.solver.bend
     const vis = this._vis
     for (let c = 0; c < CLUSTERS; c++) {
-      const o = c * 3, s = c * 4
+      const o = c * 3, s = c * 4, b = (CLUSTERS + c) * 4
       st[s] = off[o]; st[s + 1] = off[o + 1]; st[s + 2] = off[o + 2]
       st[s + 3] = vis[c] ? 1 : 0
+      st[b] = bend[o]; st[b + 1] = bend[o + 1]; st[b + 2] = bend[o + 2]
     }
     this._stateTex.needsUpdate = true
   }
@@ -214,6 +225,8 @@ export class HairSystem {
       baseC.setRGB(p.baseCol[ro], p.baseCol[ro + 1], p.baseCol[ro + 2])
       const ci = p.clusterOf(i)
       const sw = p.sway[i]
+      // 每根发丝的弯曲幅度抖动（0.25~1.0），让簇内弯曲程度有层次
+      const jitter = 0.62 + 0.38 * Math.sin(p.seed[i] * 3.1 + i * 0.37)
 
       for (let j = 0; j < NODES - 1; j++) {
         const f0 = j / (NODES - 1)
@@ -231,11 +244,11 @@ export class HairSystem {
         colArr[cIdx++] = c0.r; colArr[cIdx++] = c0.g; colArr[cIdx++] = c0.b
         colArr[cIdx++] = c1.r; colArr[cIdx++] = c1.g; colArr[cIdx++] = c1.b
 
-        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw * f0
-        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw * f1
+        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw; dispArr[dIdx++] = f0; dispArr[dIdx++] = jitter
+        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw; dispArr[dIdx++] = f1; dispArr[dIdx++] = jitter
       }
     }
-    if (cIdx !== totalVerts * 3 || dIdx !== totalVerts * 2) {
+    if (cIdx !== totalVerts * 3 || dIdx !== totalVerts * 4) {
       throw new Error('毛发属性填充长度不符')
     }
   }

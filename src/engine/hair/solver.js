@@ -1,32 +1,44 @@
 // ============================================================================
-// 毛发 · 簇级风动求解核心
+// 毛发 · 簇级风动 + 弯曲求解核心
 // ----------------------------------------------------------------------------
-// 把球面毛发划分为 CLUSTERS 个簇，每个簇用一个弹簧-阻尼质点表示整体偏移：
-//   加速度 = -k·offset + F_wind(切向) - c·velocity
-// 半隐式欧拉积分，偏移量限幅后由渲染层通过顶点属性按发丝高度/摆幅系数
-// 铺开到簇内每根发丝——发根固定、发梢沿直线摆动，不弯曲、不需逐根求解。
-// 不可见的簇（视觉剔除后）直接冻结跳过，进一步降低开销。
+// 每个簇用两个耦合的弹簧-阻尼模态描述整簇毛发的形变：
+//   1) 线性偏移 offset：整体被风推斜，加速度 = -k1·x + F_wind(切向) - c1·v
+//   2) 二次弯曲 bend：发干中段滞后于发梢产生弧度，弹簧目标跟随 offset，
+//      受风剪切驱动，加速度 = -k2·(b - follow·x) + F_wind·g_bend - c2·v_b
+// 半隐式欧拉积分并限幅。渲染层通过顶点着色器把两个向量铺开到每根发丝：
+//   p = rest + offset · (sway · f) + bend · (sway · f² · jitter)
+// 发根(f=0)固定，发梢(f=1)位移最大，中段形成二次曲线弯曲。
+// 不可见簇（视觉剔除后）直接冻结跳过。
 // ============================================================================
 import { CLUSTERS } from './particles.js'
 
-export const MAX_SWAY = 0.050   // 簇偏移最大幅值（世界单位）
-const STIFFNESS = 26.0          // 形状记忆弹簧刚度
-const DAMPING = 5.6             // 阻尼：风停后快速回稳，不余摆
-const WIND_GAIN = 0.78          // 风速 → 加速度增益
+export const MAX_SWAY = 0.050   // 线性偏移最大幅值（世界单位）
+export const MAX_BEND = 0.040   // 弯曲模态最大幅值（世界单位）
+
+const STIFFNESS = 26.0          // 偏移模态刚度
+const DAMPING = 5.6             // 偏移模态阻尼
+const WIND_GAIN = 0.78          // 风速 → 偏移加速度增益
+
+const BEND_STIFFNESS = 17.0     // 弯曲模态刚度（比偏移软，能拉出弧度）
+const BEND_DAMPING = 4.2        // 弯曲模态阻尼
+const BEND_FOLLOW = 0.55        // 弯曲目标跟随偏移的比例（发干滞后形成弯弧）
+const BEND_GAIN = 0.32          // 风剪切对弯曲模态的直接驱动
 const RADIAL_FACTOR = 0.08      // 径向分量只保留极小比例，主摆动沿切向
 
 export class HairSolverCore {
   constructor(particles, wind) {
     this.p = particles
     this.wind = wind
-    this.offset = new Float32Array(CLUSTERS * 3)   // 簇偏移向量
-    this.velocity = new Float32Array(CLUSTERS * 3) // 簇速度
+    this.offset = new Float32Array(CLUSTERS * 3)     // 簇偏移向量（线性模态）
+    this.velocity = new Float32Array(CLUSTERS * 3)   // 偏移速度
+    this.bend = new Float32Array(CLUSTERS * 3)       // 簇弯曲向量（二次模态）
+    this.bendVel = new Float32Array(CLUSTERS * 3)    // 弯曲速度
     this._w = [0, 0, 0]
     this._dir = [0, 0, 0]
   }
 
   /**
-   * 推进一帧簇级风动物理
+   * 推进一帧簇级风动 + 弯曲物理
    * @param {number} dt 帧间隔
    * @param {number} time 全局时间
    * @param {Uint8Array|Float32Array|null} visible 每簇可见性标记（0 表示被剔除）
@@ -34,7 +46,7 @@ export class HairSolverCore {
   step(dt, time, visible = null) {
     const h = Math.min(dt, 0.033)
     const center = this.p.center
-    const { offset, velocity, wind } = this
+    const { offset, velocity, bend, bendVel, wind } = this
     const w = this._w
     const d = this._dir
 
@@ -53,12 +65,11 @@ export class HairSolverCore {
       const fy = (w[1] - d[1] * wr + d[1] * wr * RADIAL_FACTOR) * WIND_GAIN
       const fz = (w[2] - d[2] * wr + d[2] * wr * RADIAL_FACTOR) * WIND_GAIN
 
-      // 弹簧回位 + 阻尼
+      // ---- 模态 1：线性偏移 ----
       let ax = -STIFFNESS * offset[o] + fx - DAMPING * velocity[o]
       let ay = -STIFFNESS * offset[o + 1] + fy - DAMPING * velocity[o + 1]
       let az = -STIFFNESS * offset[o + 2] + fz - DAMPING * velocity[o + 2]
 
-      // 半隐式欧拉
       let vx = velocity[o] + ax * h
       let vy = velocity[o + 1] + ay * h
       let vz = velocity[o + 2] + az * h
@@ -67,7 +78,6 @@ export class HairSolverCore {
       let oy = offset[o + 1] + vy * h
       let oz = offset[o + 2] + vz * h
 
-      // 限幅：超过最大摆幅时按比例缩回并放缓径向速度
       const mag = Math.hypot(ox, oy, oz)
       if (mag > MAX_SWAY) {
         const s = MAX_SWAY / mag
@@ -77,6 +87,32 @@ export class HairSolverCore {
 
       velocity[o] = vx; velocity[o + 1] = vy; velocity[o + 2] = vz
       offset[o] = ox; offset[o + 1] = oy; offset[o + 2] = oz
+
+      // ---- 模态 2：弯曲（二次形变） ----
+      // 弯曲弹簧把 bend 拉向 follow·offset（发干滞后于发梢的自然弯弧），
+      // 同时叠加风剪切直接驱动的弯曲分量。
+      const tx = BEND_FOLLOW * ox, ty = BEND_FOLLOW * oy, tz = BEND_FOLLOW * oz
+      let bax = -BEND_STIFFNESS * (bend[o] - tx) + fx * BEND_GAIN - BEND_DAMPING * bendVel[o]
+      let bay = -BEND_STIFFNESS * (bend[o + 1] - ty) + fy * BEND_GAIN - BEND_DAMPING * bendVel[o + 1]
+      let baz = -BEND_STIFFNESS * (bend[o + 2] - tz) + fz * BEND_GAIN - BEND_DAMPING * bendVel[o + 2]
+
+      let bvx = bendVel[o] + bax * h
+      let bvy = bendVel[o + 1] + bay * h
+      let bvz = bendVel[o + 2] + baz * h
+
+      let bx = bend[o] + bvx * h
+      let by = bend[o + 1] + bvy * h
+      let bz = bend[o + 2] + bvz * h
+
+      const bmag = Math.hypot(bx, by, bz)
+      if (bmag > MAX_BEND) {
+        const s = MAX_BEND / bmag
+        bx *= s; by *= s; bz *= s
+        bvx *= 0.85; bvy *= 0.85; bvz *= 0.85
+      }
+
+      bendVel[o] = bvx; bendVel[o + 1] = bvy; bendVel[o + 2] = bvz
+      bend[o] = bx; bend[o + 1] = by; bend[o + 2] = bz
     }
   }
 }

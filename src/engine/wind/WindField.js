@@ -1,20 +1,24 @@
 // ============================================================================
-// 风场：可见风轨迹 + 毛发受风采样
+// 风场：2 片带贴图的风带（整体移动的风片）+ 毛发受风采样
 // ----------------------------------------------------------------------------
-// 若干条风带（streak）随机在星球表面游走：各自沿球面切向运动，航向由低频
-// 正弦扰动转向，寿命结束后随机重生。每条风带保留一段拖尾点，用带 alpha
-// 渐变的 LineSegments 绘制成可见的风的轨迹。
-// sample(dir, time, out) 返回某球面方向处的风速向量：全局微风 + 附近风带
-// 的指数衰减影响，供毛发簇级求解读取。
+// 每片风是一条完整连续的带状网格（Ribbon），沿蜿蜒路径贴着绒面漂浮：
+//   - 路径由 PATH_POINTS 个球面方向点组成（头部在索引 0，尾部在末尾），
+//     每帧头部沿切向随机转向推进，其余点依次后移，形成整片飘移的风带；
+//   - 网格左右两缘构成连续面片，宽度沿路径正弦收尖，贴图是手绘风格的
+//     丝缕风纹（Canvas 生成，头尾渐隐），uv 随时间滚动表现风在流动；
+//   - 两片风带各自独立游走、随机重生，不是粒子拖尾。
+// sample(dir, time, out) 沿两片风带路径采样局部风速（指数衰减）。
 // ============================================================================
 import * as THREE from 'three'
 import { surfaceRadius } from '../../planet/sphereSurface.js'
 
-const STREAKS = 22
-const TRAIL = 40          // 每条风带的拖尾采样点数
-const SEG_PER_STREAK = TRAIL - 1
-const SPREAD = 0.14       // 影响范围角宽
-const TRAIL_HEIGHT = 0.17 // 略高于绒毛尖端
+const RIBBONS = 2
+const PATH_POINTS = 200       // 每片风带的路径采样点数
+const SAMPLE_STEP = 5         // 受风采样时沿路径每 5 个点取一个
+const RIBBON_WIDTH = 0.72     // 风带最大宽度（世界单位）
+const RIBBON_HEIGHT = 0.20    // 离绒面的悬浮高度
+const TILE_U = 4              // 贴图沿路径方向的平铺次数
+const SPREAD = 0.12           // 受风影响角宽
 
 function randUnit() {
   const z = Math.random() * 2 - 1
@@ -23,167 +27,326 @@ function randUnit() {
   return [r * Math.cos(a), r * Math.sin(a), z]
 }
 
-function tangentOf(n) {
+function randomTangent(n) {
   const up = [0, 1, 0]
   let t = [n[1] * up[2] - n[2] * up[1], n[2] * up[0] - n[0] * up[2], n[0] * up[1] - n[1] * up[0]]
   let l = Math.hypot(t[0], t[1], t[2])
-  if (l < 1e-6) {
-    t = [1, 0, 0]; l = 1
-  }
+  if (l < 1e-6) { t = [1, 0, 0]; l = 1 }
   t[0] /= l; t[1] /= l; t[2] /= l
-  // 随机切向方向
-  const n2 = [
+  const t2 = [
     n[1] * t[2] - n[2] * t[1],
     n[2] * t[0] - n[0] * t[2],
     n[0] * t[1] - n[1] * t[0]
   ]
   const a = Math.random() * Math.PI * 2
   const c = Math.cos(a), s = Math.sin(a)
-  return [
-    t[0] * c + n2[0] * s,
-    t[1] * c + n2[1] * s,
-    t[2] * c + n2[2] * s
-  ]
+  return [t[0] * c + t2[0] * s, t[1] * c + t2[1] * s, t[2] * c + t2[2] * s]
+}
+
+/** 手绘丝缕风纹贴图：横向柔和气流纹理，上下边缘渐隐，水平可平铺 */
+function makeWindCanvas() {
+  if (typeof document === 'undefined') return null
+  const W = 512, H = 128
+  const cv = document.createElement('canvas')
+  cv.width = W; cv.height = H
+  const ctx = cv.getContext('2d')
+  ctx.clearRect(0, 0, W, H)
+
+  // 一层柔和的丝带底光：让整片风有可见的连续体积感
+  for (let i = 0; i < 9; i++) {
+    const y0 = 26 + Math.random() * 76
+    const amp = 6 + Math.random() * 12
+    const phase = Math.random() * Math.PI * 2
+    const thick = 12 + Math.random() * 18
+    ctx.strokeStyle = `rgba(255,255,255,${(0.07 + Math.random() * 0.07).toFixed(3)})`
+    ctx.lineWidth = thick
+    ctx.lineCap = 'round'
+    for (const ox of [-W, 0, W]) {
+      ctx.beginPath()
+      for (let x = 0; x <= W; x += 10) {
+        const ph = (x / W) * Math.PI * 2 + phase
+        const y = y0 + Math.sin(ph) * amp + Math.sin(ph * 2.1 + 1.3) * amp * 0.35
+        if (x === 0) ctx.moveTo(x + ox, y)
+        else ctx.lineTo(x + ox, y)
+      }
+      ctx.stroke()
+    }
+  }
+
+  // 手绘丝缕：清晰的风纹细线
+  for (let i = 0; i < 42; i++) {
+    const y0 = 14 + Math.random() * 100
+    const amp = 3 + Math.random() * 9
+    const freq = 1 + Math.floor(Math.random() * 2)
+    const phase = Math.random() * Math.PI * 2
+    const thick = 1 + Math.random() * 2.6
+    const alpha = 0.24 + Math.random() * 0.34
+    ctx.strokeStyle = `rgba(255,255,255,${alpha.toFixed(3)})`
+    ctx.lineWidth = thick
+    ctx.lineCap = 'round'
+    for (const ox of [-W, 0, W]) {
+      ctx.beginPath()
+      for (let x = 0; x <= W; x += 8) {
+        const ph = (x / W) * Math.PI * 2 * freq + phase
+        const y = y0 + Math.sin(ph) * amp + Math.sin(ph * 2.3 + 1.1) * amp * 0.35
+        if (x === 0) ctx.moveTo(x + ox, y)
+        else ctx.lineTo(x + ox, y)
+      }
+      ctx.stroke()
+    }
+  }
+
+  // 上下边缘渐隐（v 方向），让风片两缘柔和融入背景
+  ctx.globalCompositeOperation = 'destination-in'
+  const g = ctx.createLinearGradient(0, 0, 0, H)
+  g.addColorStop(0, 'rgba(255,255,255,0)')
+  g.addColorStop(0.22, 'rgba(255,255,255,1)')
+  g.addColorStop(0.78, 'rgba(255,255,255,1)')
+  g.addColorStop(1, 'rgba(255,255,255,0)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, W, H)
+  ctx.globalCompositeOperation = 'source-over'
+  return cv
+}
+
+function makeFallbackTexture() {
+  // 无 DOM 环境（Node 纯逻辑测试）用 1×1 白色占位纹理
+  const data = new Uint8Array([255, 255, 255, 255])
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat)
+  tex.needsUpdate = true
+  return tex
 }
 
 export class WindField {
   constructor() {
-    this.streaks = []
-    for (let i = 0; i < STREAKS; i++) {
-      const s = {
-        dir: [0, 1, 0],
-        heading: [1, 0, 0],
-        trail: new Float32Array(TRAIL * 3),
-        speed: 0.5,
-        age: 0,
-        life: 4,
-        phase: 0
-      }
-      this._respawn(s, true)
-      this.streaks.push(s)
-    }
-
-    // 渲染几何：每条风带 SEG_PER_STREAK 段，每段两个顶点
-    const vertCount = STREAKS * SEG_PER_STREAK * 2
-    this._pos = new Float32Array(vertCount * 3)
-    this._col = new Float32Array(vertCount * 4)
-
-    const geo = new THREE.BufferGeometry()
-    geo.setAttribute('position', new THREE.BufferAttribute(this._pos, 3))
-    geo.setAttribute('color', new THREE.BufferAttribute(this._col, 4))
-    this._geo = geo
-
-    // 预填渐隐颜色（头部亮、尾部透明），颜色只与拖尾序号有关
-    let c = 0
-    for (let i = 0; i < STREAKS; i++) {
-      for (let k = 0; k < SEG_PER_STREAK; k++) {
-        const f0 = 1 - k / SEG_PER_STREAK
-        const f1 = 1 - (k + 1) / SEG_PER_STREAK
-        const a0 = Math.pow(f0, 1.4) * 0.75
-        const a1 = Math.pow(f1, 1.4) * 0.75
-        // 顶点 A
-        this._col[c++] = 1.0; this._col[c++] = 0.99; this._col[c++] = 0.94; this._col[c++] = a0
-        // 顶点 B
-        this._col[c++] = 1.0; this._col[c++] = 0.99; this._col[c++] = 0.94; this._col[c++] = a1
-      }
-    }
-
-    this._mat = new THREE.LineBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.NormalBlending
-    })
-    this._lines = new THREE.LineSegments(geo, this._mat)
-    this._lines.frustumCulled = false
-
     this.group = new THREE.Group()
-    this.group.add(this._lines)
+    this.ribbons = []
 
-    this._writeGeometry()
-  }
+    const canvas = makeWindCanvas()
 
-  _respawn(s, silent = false) {
-    s.dir = randUnit()
-    s.heading = tangentOf(s.dir)
-    s.speed = 0.75 + Math.random() * 0.55
-    s.age = silent ? Math.random() * 4 : 0
-    s.life = 3.5 + Math.random() * 3.5
-    s.phase = Math.random() * Math.PI * 2
-    const p = this._surfacePoint(s.dir)
-    for (let k = 0; k < TRAIL; k++) {
-      s.trail[k * 3] = p[0]
-      s.trail[k * 3 + 1] = p[1]
-      s.trail[k * 3 + 2] = p[2]
+    for (let r = 0; r < RIBBONS; r++) {
+      const dirs = new Float32Array(PATH_POINTS * 3)
+      const s = {
+        dirs,
+        heading: [1, 0, 0],
+        speed: 0.62 + Math.random() * 0.28,
+        phase: Math.random() * Math.PI * 2,
+        widthPhase: Math.random() * Math.PI * 2,
+        age: 0,
+        life: 26 + Math.random() * 18,
+        sampleDirs: new Float32Array(Math.ceil(PATH_POINTS / SAMPLE_STEP) * 3),
+        sampleHead: new Float32Array(Math.ceil(PATH_POINTS / SAMPLE_STEP) * 3),
+        sampleCount: 0,
+        // 首片风初始出生在朝向相机的前半球，保证打开页面即可看到风带
+        initDir: r === 0 ? [0.42, 0.18, 0.89] : null
+      }
+      this._resetPath(s)
+
+      // 每片风一条独立纹理（同 canvas 克隆），各自滚动偏移
+      let tex
+      if (canvas) {
+        tex = new THREE.CanvasTexture(canvas)
+        tex.colorSpace = THREE.SRGBColorSpace
+      } else {
+        tex = makeFallbackTexture()
+      }
+      tex.wrapS = THREE.RepeatWrapping
+      tex.wrapT = THREE.ClampToEdgeWrapping
+      tex.offset.x = Math.random()
+
+      const verts = PATH_POINTS * 2
+      const pos = new Float32Array(verts * 3)
+      const uv = new Float32Array(verts * 2)
+      for (let k = 0; k < PATH_POINTS; k++) {
+        const u = (k / (PATH_POINTS - 1)) * TILE_U
+        uv[k * 4] = u; uv[k * 4 + 1] = 0          // 左缘
+        uv[k * 4 + 2] = u; uv[k * 4 + 3] = 1      // 右缘
+      }
+      // 索引：每个路径间隔两个三角形
+      const idx = new Uint16Array((PATH_POINTS - 1) * 6)
+      let ii = 0
+      for (let k = 0; k < PATH_POINTS - 1; k++) {
+        const a = k * 2, b = a + 1, c = a + 2, d = a + 3
+        idx[ii++] = a; idx[ii++] = b; idx[ii++] = c
+        idx[ii++] = b; idx[ii++] = d; idx[ii++] = c
+      }
+
+      const geo = new THREE.BufferGeometry()
+      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+      geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
+      geo.setIndex(new THREE.BufferAttribute(idx, 1))
+
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        opacity: r === 0 ? 0.96 : 0.88
+      })
+
+      const mesh = new THREE.Mesh(geo, mat)
+      mesh.frustumCulled = false
+      this.group.add(mesh)
+
+      s.tex = tex
+      s.geo = geo
+      s.mat = mat
+      s.mesh = mesh
+      s.pos = pos
+      this.ribbons.push(s)
     }
+
+    this._rebuildRibbons()
   }
 
-  _surfacePoint(dir) {
-    const r = surfaceRadius(dir) + TRAIL_HEIGHT
-    return [dir[0] * r, dir[1] * r, dir[2] * r]
+  /** 初始化/重生一片风带的路径：从随机位置开始，沿切向回溯铺出一整条蜿蜒带 */
+  _resetPath(s) {
+    let d0
+    if (s.initDir) {
+      const l = Math.hypot(s.initDir[0], s.initDir[1], s.initDir[2]) || 1
+      d0 = [s.initDir[0] / l, s.initDir[1] / l, s.initDir[2] / l]
+      s.initDir = null
+    } else {
+      d0 = randUnit()
+    }
+    const h0 = randomTangent(d0)
+    s.dirs[0] = d0[0]; s.dirs[1] = d0[1]; s.dirs[2] = d0[2]
+    const h = [h0[0], h0[1], h0[2]]
+    const d = [d0[0], d0[1], d0[2]]
+    const step = 0.014 // 路径点间角步长
+    for (let k = 1; k < PATH_POINTS; k++) {
+      // 反向（尾部方向）游走：航向缓慢摆动，形成自然 S 形风带
+      const ang = Math.sin(k * 0.09 + s.phase) * 0.06 + Math.sin(k * 0.031 + s.phase * 1.7) * 0.04
+      const ca = Math.cos(ang), sa = Math.sin(ang)
+      const cx = d[1] * h[2] - d[2] * h[1]
+      const cy = d[2] * h[0] - d[0] * h[2]
+      const cz = d[0] * h[1] - d[1] * h[0]
+      let hx = h[0] * ca + cx * sa, hy = h[1] * ca + cy * sa, hz = h[2] * ca + cz * sa
+      const hd = hx * d[0] + hy * d[1] + hz * d[2]
+      hx -= d[0] * hd; hy -= d[1] * hd; hz -= d[2] * hd
+      const hl = Math.hypot(hx, hy, hz) || 1
+      h[0] = hx / hl; h[1] = hy / hl; h[2] = hz / hl
+
+      // 向尾部方向（-h）走一步
+      let nx = d[0] - h[0] * step, ny = d[1] - h[1] * step, nz = d[2] - h[2] * step
+      const nl = Math.hypot(nx, ny, nz) || 1
+      d[0] = nx / nl; d[1] = ny / nl; d[2] = nz / nl
+      // 同步旋转航向使切向仍与路径一致
+      s.dirs[k * 3] = d[0]; s.dirs[k * 3 + 1] = d[1]; s.dirs[k * 3 + 2] = d[2]
+    }
+    s.heading[0] = h[0]; s.heading[1] = h[1]; s.heading[2] = h[2]
   }
 
   update(dt, time) {
     const h = Math.min(dt, 0.05)
-    for (const s of this.streaks) {
+
+    for (const s of this.ribbons) {
       s.age += h
       if (s.age > s.life) {
-        this._respawn(s)
-        continue
+        s.age = 0
+        s.life = 26 + Math.random() * 18
+        s.speed = 0.62 + Math.random() * 0.28
+        s.phase = Math.random() * Math.PI * 2
+        this._resetPath(s)
       }
 
-      // 航向随机转向：两组低频正弦叠加，形成自然蜿蜒轨迹
-      const turn = Math.sin(time * 1.35 + s.phase) * 1.15
-        + Math.sin(time * 2.9 + s.phase * 2.3) * 0.55
+      const d = s.dirs
+      // 1) 头部航向随机游走（低频转向）
+      const turn = Math.sin(time * 0.85 + s.phase) * 0.9 + Math.sin(time * 2.1 + s.phase * 1.7) * 0.38
       const a = turn * h
       const ca = Math.cos(a), sa = Math.sin(a)
-      // 绕法线 dir 旋转 heading：h' = h*cos + (dir×h)*sin
-      const cx = s.dir[1] * s.heading[2] - s.dir[2] * s.heading[1]
-      const cy = s.dir[2] * s.heading[0] - s.dir[0] * s.heading[2]
-      const cz = s.dir[0] * s.heading[1] - s.dir[1] * s.heading[0]
+      const nx0 = d[0], ny0 = d[1], nz0 = d[2]
+      const cx = ny0 * s.heading[2] - nz0 * s.heading[1]
+      const cy = nz0 * s.heading[0] - nx0 * s.heading[2]
+      const cz = nx0 * s.heading[1] - ny0 * s.heading[0]
       let hx = s.heading[0] * ca + cx * sa
       let hy = s.heading[1] * ca + cy * sa
       let hz = s.heading[2] * ca + cz * sa
-      // 重新正交化到切平面
-      const hd = hx * s.dir[0] + hy * s.dir[1] + hz * s.dir[2]
-      hx -= s.dir[0] * hd; hy -= s.dir[1] * hd; hz -= s.dir[2] * hd
+      const hd = hx * nx0 + hy * ny0 + hz * nz0
+      hx -= nx0 * hd; hy -= ny0 * hd; hz -= nz0 * hd
       const hl = Math.hypot(hx, hy, hz) || 1
       s.heading[0] = hx / hl; s.heading[1] = hy / hl; s.heading[2] = hz / hl
 
-      // 沿球面移动：角速度 = 线速度 / 半径
-      const r = surfaceRadius(s.dir) + TRAIL_HEIGHT
-      const step = (s.speed / r) * h
-      let nx = s.dir[0] + s.heading[0] * step
-      let ny = s.dir[1] + s.heading[1] * step
-      let nz = s.dir[2] + s.heading[2] * step
-      const nl = Math.hypot(nx, ny, nz) || 1
-      s.dir[0] = nx / nl; s.dir[1] = ny / nl; s.dir[2] = nz / nl
+      // 2) 头部沿球面前进：角速度 = 线速度 / 半径
+      const r0 = surfaceRadius([nx0, ny0, nz0]) + RIBBON_HEIGHT
+      const adv = (s.speed / r0) * h
+      let mx = nx0 + s.heading[0] * adv
+      let my = ny0 + s.heading[1] * adv
+      let mz = nz0 + s.heading[2] * adv
+      const ml = Math.hypot(mx, my, mz) || 1
+      mx /= ml; my /= ml; mz /= ml
 
-      // 拖尾后移并写入新的头部位置
-      const t = s.trail
-      for (let k = TRAIL - 1; k > 0; k--) {
-        t[k * 3] = t[(k - 1) * 3]
-        t[k * 3 + 1] = t[(k - 1) * 3 + 1]
-        t[k * 3 + 2] = t[(k - 1) * 3 + 2]
+      // 3) 整条路径后移一个点，头部写入新位置
+      for (let k = PATH_POINTS - 1; k > 0; k--) {
+        d[k * 3] = d[(k - 1) * 3]
+        d[k * 3 + 1] = d[(k - 1) * 3 + 1]
+        d[k * 3 + 2] = d[(k - 1) * 3 + 2]
       }
-      const p = this._surfacePoint(s.dir)
-      t[0] = p[0]; t[1] = p[1]; t[2] = p[2]
+      d[0] = mx; d[1] = my; d[2] = mz
+
+      // 4) 贴图流动：纹理沿路径向头部方向滚动
+      s.tex.offset.x = (s.tex.offset.x + h * 0.55) % 1
     }
-    this._writeGeometry()
+
+    this._rebuildRibbons()
   }
 
-  _writeGeometry() {
-    const pos = this._pos
-    let v = 0
-    for (const s of this.streaks) {
-      const tr = s.trail
-      for (let k = 0; k < SEG_PER_STREAK; k++) {
-        const a = k * 3, b = (k + 1) * 3
-        pos[v++] = tr[a]; pos[v++] = tr[a + 1]; pos[v++] = tr[a + 2]
-        pos[v++] = tr[b]; pos[v++] = tr[b + 1]; pos[v++] = tr[b + 2]
+  /** 由两片风带的路径点重建连续带状网格与受风采样点 */
+  _rebuildRibbons() {
+    for (const s of this.ribbons) {
+      const d = s.dirs
+      const pos = s.pos
+      let v = 0
+      const sampleDirs = s.sampleDirs
+      const sampleHead = s.sampleHead
+      let sampleCount = 0
+
+      for (let k = 0; k < PATH_POINTS; k++) {
+        const o = k * 3
+        const dx = d[o], dy = d[o + 1], dz = d[o + 2]
+
+        // 路径切向：前后点差投影到切平面
+        const kp = Math.max(0, k - 1), kn = Math.min(PATH_POINTS - 1, k + 1)
+        let tx = d[kp * 3] - d[kn * 3]
+        let ty = d[kp * 3 + 1] - d[kn * 3 + 1]
+        let tz = d[kp * 3 + 2] - d[kn * 3 + 2]
+        const td = tx * dx + ty * dy + tz * dz
+        tx -= dx * td; ty -= dy * td; tz -= dz * td
+        const tl = Math.hypot(tx, ty, tz) || 1
+        tx /= tl; ty /= tl; tz /= tl
+
+        // 侧向量 = 法线 × 切向
+        let sx = dy * tz - dz * ty
+        let sy = dz * tx - dx * tz
+        let sz = dx * ty - dy * tx
+        const sl = Math.hypot(sx, sy, sz) || 1
+        sx /= sl; sy /= sl; sz /= sl
+
+        // 宽度沿路径两端收尖，中段最宽
+        const u = k / (PATH_POINTS - 1)
+        const taper = Math.pow(Math.sin(Math.PI * u), 0.55)
+        const halfW = RIBBON_WIDTH * 0.5 * Math.max(0.02, taper)
+          * (0.85 + 0.15 * Math.sin(time_noise(k, s.widthPhase)))
+
+        const rr = surfaceRadius([dx, dy, dz]) + RIBBON_HEIGHT
+        const bx = dx * rr, by = dy * rr, bz = dz * rr
+
+        // 左缘
+        pos[v++] = bx + sx * halfW; pos[v++] = by + sy * halfW; pos[v++] = bz + sz * halfW
+        // 右缘
+        pos[v++] = bx - sx * halfW; pos[v++] = by - sy * halfW; pos[v++] = bz - sz * halfW
+
+        if (k % SAMPLE_STEP === 0 && sampleCount < sampleHead.length / 3) {
+          const so = sampleCount * 3
+          sampleDirs[so] = dx; sampleDirs[so + 1] = dy; sampleDirs[so + 2] = dz
+          // 风速沿风带前进方向（与贴图流动方向一致：由尾吹向头）
+          sampleHead[so] = tx; sampleHead[so + 1] = ty; sampleHead[so + 2] = tz
+          sampleCount++
+        }
       }
+      s.sampleCount = sampleCount
+      s.geo.attributes.position.needsUpdate = true
     }
-    this._geo.attributes.position.needsUpdate = true
   }
 
   /**
@@ -198,19 +361,36 @@ export class WindField {
     let wy = Math.sin(time * 0.17 + 1.3) * 0.05
     let wz = Math.sin(time * 0.21) * 0.10
 
-    for (const s of this.streaks) {
-      const dot = dir[0] * s.dir[0] + dir[1] * s.dir[1] + dir[2] * s.dir[2]
-      if (dot < 0.45) continue
-      const infl = Math.exp((dot - 1) / SPREAD) * s.speed * 2.2
-      wx += s.heading[0] * infl
-      wy += s.heading[1] * infl
-      wz += s.heading[2] * infl
+    for (const s of this.ribbons) {
+      const sd = s.sampleDirs
+      const sh = s.sampleHead
+      const n = s.sampleCount
+      let best = -2, bestI = -1
+      for (let i = 0; i < n; i++) {
+        const o = i * 3
+        const dot = dir[0] * sd[o] + dir[1] * sd[o + 1] + dir[2] * sd[o + 2]
+        if (dot > best) { best = dot; bestI = i }
+      }
+      if (bestI < 0 || best < 0.55) continue
+      const o = bestI * 3
+      const infl = Math.exp((best - 1) / SPREAD) * s.speed * 2.4
+      wx += sh[o] * infl
+      wy += sh[o + 1] * infl
+      wz += sh[o + 2] * infl
     }
     out[0] = wx; out[1] = wy; out[2] = wz
   }
 
   dispose() {
-    this._geo.dispose()
-    this._mat.dispose()
+    for (const s of this.ribbons) {
+      s.geo.dispose()
+      s.mat.dispose()
+      s.tex.dispose()
+    }
   }
+}
+
+/** 路径宽度的小幅脉动，使用路径索引与相位产生柔和起伏 */
+function time_noise(k, phase) {
+  return k * 0.19 + phase
 }

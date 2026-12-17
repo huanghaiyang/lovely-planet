@@ -178,8 +178,8 @@ export class PlanetScene {
     const dt = Math.min(this.clock.getDelta(), 0.05)
     const t = this.clock.elapsedTime
 
-    // 星球缓慢自转，先更新世界矩阵再让毛发做视觉剔除
-    this.planetGroup.rotation.y += 0.05 * dt
+    // 星球缓慢自转；按住右键旋转时暂停自转
+    if (!this._rotating) this.planetGroup.rotation.y += 0.05 * dt
     this.planetGroup.updateMatrixWorld(true)
 
     // 风场更新（可见风带轨迹），毛发按簇受风解算

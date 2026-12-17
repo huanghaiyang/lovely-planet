@@ -6,7 +6,7 @@ import {
   UNDER_PER_CLUSTER, TIP_PER_CLUSTER, HairParticles, LAYER_UNDER
 } from '../src/engine/hair/particles.js'
 import { WindField } from '../src/engine/wind/WindField.js'
-import { HairSolverCore, MAX_SWAY } from '../src/engine/hair/solver.js'
+import { HairSolverCore, MAX_SWAY, MAX_BEND } from '../src/engine/hair/solver.js'
 import { HairSystem } from '../src/engine/hair/HairSystem.js'
 
 const surfaceRadius = (d) => 3.0 + 0.1 * (d[1] * 0.5 + 0.5)
@@ -36,32 +36,41 @@ for (let c = 0; c < CLUSTERS; c++) {
   if (p.clusterOf(j0) !== c || p.clusterOf(j0 + TIP_PER_CLUSTER - 1) !== c) throw new Error(`毛尖簇索引错误 c=${c}`)
 }
 
-// 风场：推进并校验轨迹有限
+// 风场：2 片风带，推进并校验路径方向单位化、网格顶点有限
 const wind = new WindField()
+if (wind.ribbons.length !== 2) throw new Error(`风带数量应为 2，实际 ${wind.ribbons.length}`)
 for (let k = 0; k < 120; k++) wind.update(1 / 60, k / 60)
-for (const s of wind.streaks) {
-  const dl = Math.hypot(s.dir[0], s.dir[1], s.dir[2])
-  if (Math.abs(dl - 1) > 1e-4) throw new Error(`风带方向非单位向量：${dl}`)
-  if (nanCount(s.trail) > 0) throw new Error('风带轨迹出现 NaN')
+for (const r of wind.ribbons) {
+  const n = r.dirs.length / 3
+  for (let k = 0; k < n; k++) {
+    const dl = Math.hypot(r.dirs[k * 3], r.dirs[k * 3 + 1], r.dirs[k * 3 + 2])
+    if (Math.abs(dl - 1) > 1e-4) throw new Error(`风带路径点非单位方向：k=${k} len=${dl}`)
+  }
+  if (nanCount(r.pos) > 0) throw new Error('风带网格顶点出现 NaN')
+  if (r.sampleCount < 4) throw new Error('风带受风采样点不足')
 }
 const sampleOut = [0, 0, 0]
 wind.sample([p.center[0], p.center[1], p.center[2]], 1.0, sampleOut)
 if (nanCount(sampleOut) > 0) throw new Error('风场采样出现 NaN')
 
-// 簇级求解：推进 120 步
+// 簇级求解：推进 120 步，校验偏移与弯曲两模态
 const solver = new HairSolverCore(p, wind)
 for (let k = 0; k < 120; k++) solver.step(1 / 60, k / 60)
-if (nanCount(solver.offset) > 0 || nanCount(solver.velocity) > 0) throw new Error('簇求解出现 NaN')
-let maxOff = 0, maxVel = 0
+if (nanCount(solver.offset) > 0 || nanCount(solver.bend) > 0) throw new Error('簇求解出现 NaN')
+let maxOff = 0, maxVel = 0, maxBend = 0
 for (let c = 0; c < CLUSTERS; c++) {
   const o = c * 3
   const m = Math.hypot(solver.offset[o], solver.offset[o + 1], solver.offset[o + 2])
   const v = Math.hypot(solver.velocity[o], solver.velocity[o + 1], solver.velocity[o + 2])
+  const b = Math.hypot(solver.bend[o], solver.bend[o + 1], solver.bend[o + 2])
   if (m > maxOff) maxOff = m
   if (v > maxVel) maxVel = v
+  if (b > maxBend) maxBend = b
 }
 if (maxOff > MAX_SWAY + 1e-5) throw new Error(`簇偏移超出限幅：${maxOff}`)
+if (maxBend > MAX_BEND + 1e-5) throw new Error(`簇弯曲超出限幅：${maxBend}`)
 if (maxOff < 1e-4) throw new Error(`风场未驱动毛发：maxOff=${maxOff}`)
+if (maxBend < 1e-4) throw new Error(`弯曲模态未被驱动：maxBend=${maxBend}`)
 
 // 视觉剔除：默认相机距离应剔除背面簇；拉近后可见簇减少
 const hair = new HairSystem(wind)
@@ -82,4 +91,4 @@ if (visFar <= 0 || visFar >= CLUSTERS) throw new Error(`远景剔除异常：vis
 if (visNear <= 0 || visNear >= visFar) throw new Error(`近景剔除异常：near=${visNear} far=${visFar}`)
 if (nanCount(hair._state) > 0) throw new Error('簇状态纹理出现 NaN')
 
-console.log(`HAIR_OK strands=${STRANDS} clusters=${CLUSTERS} nodes=${NODES} maxOff=${maxOff.toFixed(4)} maxVel=${maxVel.toFixed(4)} visFar=${visFar} visNear=${visNear}`)
+console.log(`HAIR_OK strands=${STRANDS} clusters=${CLUSTERS} nodes=${NODES} maxOff=${maxOff.toFixed(4)} maxBend=${maxBend.toFixed(4)} maxVel=${maxVel.toFixed(4)} visFar=${visFar} visNear=${visNear}`)
