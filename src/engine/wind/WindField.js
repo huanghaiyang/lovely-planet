@@ -72,7 +72,7 @@ export class WindField {
       const s = {
         dirs,
         heading: [1, 0, 0],
-        speed: 0.31 + Math.random() * 0.14,
+        speed: 0.62 + Math.random() * 0.28,
         curSpeed: 0.25,
         phase: Math.random() * Math.PI * 2,
         age: 0,
@@ -245,7 +245,7 @@ export class WindField {
       if (s.age > s.life) {
         s.age = 0
         s.life = 26 + Math.random() * 18
-        s.speed = 0.31 + Math.random() * 0.14
+        s.speed = 0.62 + Math.random() * 0.28
         s.curSpeed = s.speed
         s.phase = Math.random() * Math.PI * 2
         this._resetPath(s)
