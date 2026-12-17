@@ -491,22 +491,29 @@ export class WindField {
    */
   sample(dir, time, out) {
     const dx = dir[0], dy = dir[1], dz = dir[2]
-    // 默认微风：绕星球自转轴的切向环流，叠加缓慢起伏，保证整颗星球表面
-    // 始终有轻柔的毛发起伏
-    const swirl = BREEZE_SPEED * (0.78 + 0.22 * Math.sin(time * 0.31 + dx * 3.1 + dz * 2.3))
-    // e1 = up × dir（切向，环流方向）
+    // 默认微风：沿球面传播的行进阵风波（不是静止的恒定风，否则毛发只是
+    // 被静态吹歪、看起来毫无动感）。波前随时间扫过整颗星球，
+    // 让每一片区域的毛发依次起伏、方向也随之摆动。
+    const ph1 = time * 1.15 - (dx * 3.4 + dy * 2.1 + dz * 2.7)
+    const ph2 = time * 0.83 + (dx * 2.2 - dy * 3.3 + dz * 1.9)
+    const ph3 = time * 1.57 - (dx * 1.7 - dy * 2.9 + dz * 3.8)
+    // 阵风包络：0.18~1.0 起伏，波前之间有明显强弱交替
+    const gust = 0.58 + 0.42 * Math.sin(ph1) * (0.65 + 0.35 * Math.sin(ph3))
+    // e1 = up × dir（绕自转轴的切向环流方向）
     let e1x = dz, e1y = 0, e1z = -dx
     let e1l = Math.hypot(e1x, e1y, e1z)
     if (e1l < 1e-4) { e1x = 1; e1y = 0; e1z = 0; e1l = 1 }
     e1x /= e1l; e1y /= e1l; e1z /= e1l
-    // e2 = dir × e1（第二切向，用于轻微摆动分量）
+    // e2 = dir × e1（第二切向，提供垂直方向的起伏摆动）
     const e2x = dy * e1z - dz * e1y
     const e2y = dz * e1x - dx * e1z
     const e2z = dx * e1y - dy * e1x
-    const sway = BREEZE_SPEED * 0.35 * Math.sin(time * 0.47 + dx * 4.2 - dz * 3.6 + dy * 2.0)
-    let wx = e1x * swirl + e2x * sway
-    let wy = e1y * swirl + e2y * sway
-    let wz = e1z * swirl + e2z * sway
+    // 主风向随波前改变符号/强度，叠加第二切向的横摆
+    const swirl = BREEZE_SPEED * gust * (0.75 + 0.25 * Math.cos(ph1 - 0.6))
+    const cross = BREEZE_SPEED * (0.42 * Math.sin(ph2) + 0.22 * Math.sin(ph3 + 0.8))
+    let wx = e1x * swirl + e2x * cross
+    let wy = e1y * swirl + e2y * cross
+    let wz = e1z * swirl + e2z * cross
 
     for (const s of this.ribbons) {
       const sd = s.sampleDirs
