@@ -21,16 +21,18 @@ const PARTICLE_ALT_MIN = 0.05 // 粒子离绒毛表面的最低高度
 const PARTICLE_ALT_MAX = 0.26 // 粒子最高高度
 const PARTICLE_ADVANCE = 150  // 粒子沿路径每秒推进的索引数（沿流线的线速度）
 const BREEZE_SPEED = 0.68     // 全球默认微风强度（切向，再次 ×2）
-const MAX_TURN_RATE = 0.040   // 气流航向最大转向角速度（rad/s），禁止急转
+const MAX_DEV = 0.55          // 气流航向相对锚定大圆航向的最大偏角（rad），结构上禁止掉头回折
+const THETA_RATE = 0.06       // 偏航角变化速率上限（rad/s），平缓缓弯
 const MAX_SURFACE_RADIUS = 3.0 + 0.46 + 0.03 // 星球隆起最大半径 + 安全余量（禁止闯入星球内部）
 const SEP_START = 0.85        // 两股气流开始互相避让的角距（rad）
 const SEP_RESET = 0.26        // 角距小于此值时强制重置其中一股气流（禁止交会）
 const SEP_SPAWN = 1.05        // 新生气流与另一股气流路径的最小角距（rad）
+const SEP_ARC = 0.88          // 新生整条路径弧与另一股气流路径的最小角距（rad）
 const LATERAL_MAX = 0.124     // 粒子横向散布最大角偏移（宽度 ×2）
 const FADE_TIME = 3.0         // 气流淡出/淡入时长（秒），放缓过渡禁止突然消失
-const SELF_SKIP = 140         // 自避让时忽略头部最近的路径点数
-const SELF_SEP_START = 0.50   // 与自身旧路径开始避让的角距（rad）
-const SELF_SEP_RESET = 0.26   // 与自身旧路径过近则淡出换位（禁止回折重叠）
+const SELF_SKIP = 140         // （保留常量）自避让忽略头部最近的路径点数
+const SELF_SEP_START = 0.50   // （保留常量）与自身旧路径开始避让的角距（rad）
+const SELF_SEP_RESET = 0.26   // （保留常量）与自身旧路径过近则淡出换位
 
 function randUnit() {
   const z = Math.random() * 2 - 1
@@ -69,6 +71,8 @@ export class WindField {
       const s = {
         dirs,
         heading: [1, 0, 0],
+        anchor: [1, 0, 0],
+        theta: 0,
         speed: 0.62 + Math.random() * 0.28,
         curSpeed: 0.5,
         phase: Math.random() * Math.PI * 2,
@@ -86,6 +90,8 @@ export class WindField {
         pBase: r * PARTICLE_PER_STREAM,
         pPos: new Float32Array(PARTICLE_PER_STREAM * 3)
       }
+      // 先登记再生成路径：第二股气流出生选点时会避开第一股气流
+      this.ribbons.push(s)
       this._resetPath(s)
       s.curSpeed = s.speed
 
@@ -104,7 +110,6 @@ export class WindField {
         p.k = Math.random() * (PATH_POINTS - 2)
         s.particles.push(p)
       }
-      this.ribbons.push(s)
     }
 
     const geo = new THREE.BufferGeometry()
@@ -166,63 +171,105 @@ export class WindField {
     let worst = -1
     for (const o of this.ribbons) {
       if (o === s || o === exclude) continue
-      const sd = o.sampleDirs
       const n = o.sampleCount
-      for (let i = 0; i < n; i++) {
-        const k = i * 3
-        // 路径加密相邻点取跳采样，快速估计距离
-        if (i % 2 !== 0 && n > 24) continue
-        const dot = dir[0] * sd[k] + dir[1] * sd[k + 1] + dir[2] * sd[k + 2]
-        if (dot > worst) worst = dot
+      if (n > 0) {
+        const sd = o.sampleDirs
+        for (let i = 0; i < n; i++) {
+          if (i % 2 !== 0 && n > 24) continue
+          const k = i * 3
+          const dot = dir[0] * sd[k] + dir[1] * sd[k + 1] + dir[2] * sd[k + 2]
+          if (dot > worst) worst = dot
+        }
+      } else {
+        // 采样点尚未构建（构造阶段）：直接扫描路径本体，避免两股气流初始重叠
+        const dd = o.dirs
+        for (let j = 0; j < PATH_POINTS; j += 8) {
+          const k = j * 3
+          const dot = dir[0] * dd[k] + dir[1] * dd[k + 1] + dir[2] * dd[k + 2]
+          if (dot > worst) worst = dot
+        }
       }
     }
     return worst
   }
 
-  /** 初始化/重生一股气流的路径：从随机位置开始，沿切向回溯铺出一整条平缓长弧 */
-  _resetPath(s) {
-    let d0
-    if (s.initDir) {
-      const l = Math.hypot(s.initDir[0], s.initDir[1], s.initDir[2]) || 1
-      d0 = [s.initDir[0] / l, s.initDir[1] / l, s.initDir[2] / l]
-      s.initDir = null
-    } else {
-      // 随机挑选与另一股气流路径保持足够角距的出生点，杜绝两股气流交会
-      let best = null, bestDot = 2
-      for (let t = 0; t < 32; t++) {
-        const cand = randUnit()
-        const dot = this._closestToOthers(s, cand, null)
-        if (dot < bestDot) { bestDot = dot; best = cand }
-        if (dot < Math.cos(SEP_SPAWN)) break
+  /** 候选路径弧与其它气流路径的最大点积余弦（越小越远） */
+  _arcSeparation(s, arr) {
+    let worst = -1
+    for (const o of this.ribbons) {
+      if (o === s) continue
+      const dd = o.dirs
+      for (let a = 0; a < PATH_POINTS; a += 6) {
+        const ax = arr[a * 3], ay = arr[a * 3 + 1], az = arr[a * 3 + 2]
+        for (let b = 0; b < PATH_POINTS; b += 8) {
+          const dot = ax * dd[b * 3] + ay * dd[b * 3 + 1] + az * dd[b * 3 + 2]
+          if (dot > worst) worst = dot
+        }
       }
-      d0 = best || randUnit()
     }
-    const h0 = randomTangent(d0)
-    s.dirs[0] = d0[0]; s.dirs[1] = d0[1]; s.dirs[2] = d0[2]
-    const h = [h0[0], h0[1], h0[2]]
-    const d = [d0[0], d0[1], d0[2]]
-    const step = (s.speed * 0.675) / (3.3 * 60)
-    for (let k = 1; k < PATH_POINTS; k++) {
-      // 反向（尾部方向）铺开：曲率恒为正且平滑变化，整条路径是单侧大弧，
-      // 不会出现曲率反号或尖角（杜绝 V 形转弯）
-      const curv = 0.30 + 0.12 * Math.sin(k * 0.02 + s.phase) + 0.05 * Math.sin(k * 0.045 + s.phase * 1.7)
-      const ang = step * curv
-      const ca = Math.cos(ang), sa = Math.sin(ang)
-      const cx = d[1] * h[2] - d[2] * h[1]
-      const cy = d[2] * h[0] - d[0] * h[2]
-      const cz = d[0] * h[1] - d[1] * h[0]
-      let hx = h[0] * ca + cx * sa, hy = h[1] * ca + cy * sa, hz = h[2] * ca + cz * sa
-      const hd = hx * d[0] + hy * d[1] + hz * d[2]
-      hx -= d[0] * hd; hy -= d[1] * hd; hz -= d[2] * hd
-      const hl = Math.hypot(hx, hy, hz) || 1
-      h[0] = hx / hl; h[1] = hy / hl; h[2] = hz / hl
+    return worst
+  }
 
-      let nx = d[0] - h[0] * step, ny = d[1] - h[1] * step, nz = d[2] - h[2] * step
-      const nl = Math.hypot(nx, ny, nz) || 1
-      d[0] = nx / nl; d[1] = ny / nl; d[2] = nz / nl
-      s.dirs[k * 3] = d[0]; s.dirs[k * 3 + 1] = d[1]; s.dirs[k * 3 + 2] = d[2]
+  /** 初始化/重生一股气流的路径：随机选址 + 生成平缓长弧，
+   *  并校验整条弧与另一股气流路径保持足够角距（杜绝交会），不合格则重新选址。 */
+  _resetPath(s) {
+    const step = (s.speed * 0.675) / (3.3 * 60)
+    const arc = new Float32Array(PATH_POINTS * 3)
+    let bestArc = null
+    let bestDot = 2
+    const initDir = s.initDir
+    for (let attempt = 0; attempt < 28; attempt++) {
+      let d0
+      if (initDir && attempt === 0) {
+        const l = Math.hypot(initDir[0], initDir[1], initDir[2]) || 1
+        d0 = [initDir[0] / l, initDir[1] / l, initDir[2] / l]
+      } else {
+        d0 = randUnit()
+      }
+      const h0 = randomTangent(d0)
+      arc[0] = d0[0]; arc[1] = d0[1]; arc[2] = d0[2]
+      const h = [h0[0], h0[1], h0[2]]
+      const d = [d0[0], d0[1], d0[2]]
+      for (let k = 1; k < PATH_POINTS; k++) {
+        // 反向（尾部方向）铺开：曲率恒为正且平滑变化，单侧大弧无尖角无回折
+        const curv = 0.30 + 0.12 * Math.sin(k * 0.02 + s.phase) + 0.05 * Math.sin(k * 0.045 + s.phase * 1.7)
+        const ang = step * curv
+        const ca = Math.cos(ang), sa = Math.sin(ang)
+        const cx = d[1] * h[2] - d[2] * h[1]
+        const cy = d[2] * h[0] - d[0] * h[2]
+        const cz = d[0] * h[1] - d[1] * h[0]
+        let hx = h[0] * ca + cx * sa, hy = h[1] * ca + cy * sa, hz = h[2] * ca + cz * sa
+        const hd = hx * d[0] + hy * d[1] + hz * d[2]
+        hx -= d[0] * hd; hy -= d[1] * hd; hz -= d[2] * hd
+        const hl = Math.hypot(hx, hy, hz) || 1
+        h[0] = hx / hl; h[1] = hy / hl; h[2] = hz / hl
+
+        let nx = d[0] - h[0] * step, ny = d[1] - h[1] * step, nz = d[2] - h[2] * step
+        const nl = Math.hypot(nx, ny, nz) || 1
+        d[0] = nx / nl; d[1] = ny / nl; d[2] = nz / nl
+        arc[k * 3] = d[0]; arc[k * 3 + 1] = d[1]; arc[k * 3 + 2] = d[2]
+      }
+      const sep = this._arcSeparation(s, arc)
+      if (sep < bestDot) {
+        bestDot = sep
+        bestArc = arc.slice()
+      }
+      // 整条弧都与另一股气流保持 ≥ SEP_ARC 的角距才接受
+      if (sep < Math.cos(SEP_ARC)) break
     }
-    s.heading[0] = h[0]; s.heading[1] = h[1]; s.heading[2] = h[2]
+    s.initDir = null
+    if (bestArc) s.dirs.set(bestArc)
+    // 注意：生成循环末尾的 h 是“尾部处”的切向，不能当头部前进方向。
+    // 头部前进方向取索引 0 → 1 的方向（从尾部指向头部），
+    // 否则新气流一出生就会沿自己的尾巴往回走（回折）。
+    let fx = s.dirs[0] - s.dirs[3]
+    let fy = s.dirs[1] - s.dirs[4]
+    let fz = s.dirs[2] - s.dirs[5]
+    const fl = Math.hypot(fx, fy, fz) || 1
+    fx /= fl; fy /= fl; fz /= fl
+    s.heading[0] = fx; s.heading[1] = fy; s.heading[2] = fz
+    s.anchor[0] = fx; s.anchor[1] = fy; s.anchor[2] = fz
+    s.theta = 0
   }
 
   /** 粒子在气流尾部重生：k 从接近 PATH_POINTS 处开始，随流线一路推进到头部 */
@@ -253,6 +300,7 @@ export class WindField {
           s.phase = Math.random() * Math.PI * 2
           s.breathPhase = Math.random() * Math.PI * 2
           this._resetPath(s)
+          this._rebuildSamples()
           for (const p of s.particles) p.k = Math.random() * (PATH_POINTS - 2)
         }
       } else if (s.fadeDir > 0) {
@@ -260,17 +308,17 @@ export class WindField {
         if (s.fade >= 1) s.fadeDir = 0
       }
       if (s.age > s.life && s.fadeDir === 0) s.fadeDir = -1
+      // 淡出期间冻结气流（不前进、不移动），保证淡出过程中不会与其他气流交会
+      if (s.fadeDir < 0) continue
 
       const d = s.dirs
       const nx0 = d[0], ny0 = d[1], nz0 = d[2]
 
-      // 1) 避让：与另一股气流、以及自身更早的路径都保持距离；
-      //    角距过近时朝远离方向转向，极近时淡出换位（禁止交会、禁止回折重叠）
-      let avoidTurn = 0
+      // 1) 避让另一股气流 → 目标偏航角（相对锚定航向，限幅 ±MAX_DEV）
+      let desired = null
       if (s.fadeDir === 0) {
         const cosStart = Math.cos(SEP_START), cosReset = Math.cos(SEP_RESET)
-        const cosSelfStart = Math.cos(SELF_SEP_START), cosSelfReset = Math.cos(SELF_SEP_RESET)
-        // 1a) 对另一股气流
+        const an = s.anchor
         for (const o of this.ribbons) {
           if (o === s) continue
           const sd = o.sampleDirs
@@ -293,65 +341,44 @@ export class WindField {
             const al = Math.hypot(ax, ay, az)
             if (al > 1e-6) {
               ax /= al; ay /= al; az /= al
-              const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
-              const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
-              const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
-              const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
-              const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
-              const urgency = Math.min(1.6, (SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SEP_START + 0.3)
-              avoidTurn += ang * 1.2 * urgency
-            }
-          }
-        }
-        // 1b) 对自身旧路径（跳过头部附近最近段）：防止绕回形成回折
-        if (s.fadeDir === 0) {
-          let best = -2, bestI = -1
-          for (let i = SELF_SKIP; i < PATH_POINTS; i += 6) {
-            const k = i * 3
-            const dot = nx0 * d[k] + ny0 * d[k + 1] + nz0 * d[k + 2]
-            if (dot > best) { best = dot; bestI = k }
-          }
-          if (bestI >= 0) {
-            if (best > cosSelfReset) {
-              s.fadeDir = -1
-            } else if (best > cosSelfStart) {
-              const px = d[bestI], py = d[bestI + 1], pz = d[bestI + 2]
-              const dotp = nx0 * px + ny0 * py + nz0 * pz
-              let ax = nx0 - px * dotp, ay = ny0 - py * dotp, az = nz0 - pz * dotp
-              const ad = ax * nx0 + ay * ny0 + az * nz0
-              ax -= nx0 * ad; ay -= ny0 * ad; az -= nz0 * ad
-              const al = Math.hypot(ax, ay, az)
-              if (al > 1e-6) {
-                ax /= al; ay /= al; az /= al
-                const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
-                const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
-                const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
-                const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
-                const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
-                const urgency = Math.min(1.6, (SELF_SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SELF_SEP_START + 0.3)
-                avoidTurn += ang * 1.5 * urgency
-              }
+              const sx = ny0 * an[2] - nz0 * an[1]
+              const sy = nz0 * an[0] - nx0 * an[2]
+              const sz = nx0 * an[1] - ny0 * an[0]
+              const cA = an[0] * ax + an[1] * ay + an[2] * az
+              const sA = sx * ax + sy * ay + sz * az
+              desired = Math.atan2(sA, cA)
             }
           }
         }
       }
 
-      // 1c) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
-      let turn = Math.sin(time * 0.13 + s.phase) * 0.028 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.010
-      turn += Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, avoidTurn))
-      turn = Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, turn))
-      const a = turn * h
-      const ca = Math.cos(a), sa = Math.sin(a)
-      const cx = ny0 * s.heading[2] - nz0 * s.heading[1]
-      const cy = nz0 * s.heading[0] - nx0 * s.heading[2]
-      const cz = nx0 * s.heading[1] - ny0 * s.heading[0]
-      let hx = s.heading[0] * ca + cx * sa
-      let hy = s.heading[1] * ca + cy * sa
-      let hz = s.heading[2] * ca + cz * sa
+      // 2) 偏航角动力学：航向锚定在大圆测地线上（平行输运），只允许
+      //    ±MAX_DEV 的缓偏，总转角结构性受限，永远无法掉头/回折
+      let target
+      if (desired !== null) {
+        target = Math.max(-MAX_DEV, Math.min(MAX_DEV, desired))
+      } else {
+        target = Math.sin(time * 0.23 + s.phase) * 0.22 + Math.sin(time * 0.41 + s.phase * 1.9) * 0.10
+        target = Math.max(-MAX_DEV, Math.min(MAX_DEV, target))
+      }
+      let dTheta = (target - s.theta) * 1.3
+      dTheta = Math.max(-THETA_RATE, Math.min(THETA_RATE, dTheta))
+      s.theta = Math.max(-MAX_DEV, Math.min(MAX_DEV, s.theta + dTheta * h))
+
+      // 3) 由锚定航向绕法线旋转 θ 得到当前航向
+      const an2 = s.anchor
+      const ct = Math.cos(s.theta), st = Math.sin(s.theta)
+      const rx = ny0 * an2[2] - nz0 * an2[1]
+      const ry = nz0 * an2[0] - nx0 * an2[2]
+      const rz = nx0 * an2[1] - ny0 * an2[0]
+      let hx = an2[0] * ct + rx * st
+      let hy = an2[1] * ct + ry * st
+      let hz = an2[2] * ct + rz * st
       const hd = hx * nx0 + hy * ny0 + hz * nz0
       hx -= nx0 * hd; hy -= ny0 * hd; hz -= nz0 * hd
       const hl = Math.hypot(hx, hy, hz) || 1
-      s.heading[0] = hx / hl; s.heading[1] = hy / hl; s.heading[2] = hz / hl
+      hx /= hl; hy /= hl; hz /= hl
+      s.heading[0] = hx; s.heading[1] = hy; s.heading[2] = hz
 
       // 2) 头部沿球面前进：阵风调制 0.35~1.0 倍基准速度
       const g1 = 0.5 + 0.5 * Math.sin(time * 0.43 + s.phase)
@@ -365,6 +392,29 @@ export class WindField {
       let mz = nz0 + s.heading[2] * adv
       const ml = Math.hypot(mx, my, mz) || 1
       mx /= ml; my /= ml; mz /= ml
+
+      // 锚定航向沿球面平行输运到新切平面（保持与大圆测地线一致的参考方向）
+      const an3 = s.anchor
+      let kx = ny0 * mz - nz0 * my
+      let ky = nz0 * mx - nx0 * mz
+      let kz = nx0 * my - ny0 * mx
+      const kl = Math.hypot(kx, ky, kz)
+      if (kl > 1e-9) {
+        kx /= kl; ky /= kl; kz /= kl
+        const delta = Math.atan2(kl, nx0 * mx + ny0 * my + nz0 * mz)
+        const cd = Math.cos(delta), sd = Math.sin(delta)
+        const qx = ky * an3[2] - kz * an3[1]
+        const qy = kz * an3[0] - kx * an3[2]
+        const qz = kx * an3[1] - ky * an3[0]
+        const kd = kx * an3[0] + ky * an3[1] + kz * an3[2]
+        let ax2 = an3[0] * cd + qx * sd + kx * kd * (1 - cd)
+        let ay2 = an3[1] * cd + qy * sd + ky * kd * (1 - cd)
+        let az2 = an3[2] * cd + qz * sd + kz * kd * (1 - cd)
+        const ad2 = ax2 * mx + ay2 * my + az2 * mz
+        ax2 -= mx * ad2; ay2 -= my * ad2; az2 -= mz * ad2
+        const al2 = Math.hypot(ax2, ay2, az2) || 1
+        an3[0] = ax2 / al2; an3[1] = ay2 / al2; an3[2] = az2 / al2
+      }
 
       // 3) 整条路径后移一个点，头部写入新位置
       for (let k = PATH_POINTS - 1; k > 0; k--) {
