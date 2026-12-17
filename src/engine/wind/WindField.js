@@ -27,6 +27,10 @@ const SEP_START = 0.85        // 两股气流开始互相避让的角距（rad�
 const SEP_RESET = 0.26        // 角距小于此值时强制重置其中一股气流（禁止交会）
 const SEP_SPAWN = 1.05        // 新生气流与另一股气流路径的最小角距（rad）
 const LATERAL_MAX = 0.124     // 粒子横向散布最大角偏移（宽度 ×2）
+const FADE_TIME = 1.1         // 气流淡出/淡入时长（秒），禁止突然消失
+const SELF_SKIP = 140         // 自避让时忽略头部最近的路径点数
+const SELF_SEP_START = 0.50   // 与自身旧路径开始避让的角距（rad）
+const SELF_SEP_RESET = 0.26   // 与自身旧路径过近则淡出换位（禁止回折重叠）
 
 function randUnit() {
   const z = Math.random() * 2 - 1
@@ -68,6 +72,9 @@ export class WindField {
         speed: 0.62 + Math.random() * 0.28,
         curSpeed: 0.5,
         phase: Math.random() * Math.PI * 2,
+        breathPhase: Math.random() * Math.PI * 2,
+        fade: 1,
+        fadeDir: 0,
         age: 0,
         life: 26 + Math.random() * 18,
         sampleDirs: new Float32Array(Math.ceil(PATH_POINTS / SAMPLE_STEP) * 3),
@@ -232,66 +239,104 @@ export class WindField {
 
     for (const s of this.ribbons) {
       s.age += h
-      if (s.age > s.life) {
-        s.age = 0
-        s.life = 26 + Math.random() * 18
-        s.speed = 0.62 + Math.random() * 0.28
-        s.curSpeed = s.speed
-        s.phase = Math.random() * Math.PI * 2
-        this._resetPath(s)
+
+      // 0) 淡出/淡入状态机：任何换位都先淡出再淡入，禁止气流突然消失
+      if (s.fadeDir < 0) {
+        s.fade -= h / FADE_TIME
+        if (s.fade <= 0) {
+          s.fade = 0
+          s.fadeDir = 1
+          s.age = 0
+          s.life = 26 + Math.random() * 18
+          s.speed = 0.62 + Math.random() * 0.28
+          s.curSpeed = s.speed
+          s.phase = Math.random() * Math.PI * 2
+          s.breathPhase = Math.random() * Math.PI * 2
+          this._resetPath(s)
+          for (const p of s.particles) p.k = Math.random() * (PATH_POINTS - 2)
+        }
+      } else if (s.fadeDir > 0) {
+        s.fade = Math.min(1, s.fade + h / FADE_TIME)
+        if (s.fade >= 1) s.fadeDir = 0
       }
+      if (s.age > s.life && s.fadeDir === 0) s.fadeDir = -1
 
       const d = s.dirs
       const nx0 = d[0], ny0 = d[1], nz0 = d[2]
 
-      // 1) 与另一股气流的避让：找最近采样点，若角距过近则朝远离方向转向；
-      //    极近时整股气流重置到远离对方的位置（禁止交会）
+      // 1) 避让：与另一股气流、以及自身更早的路径都保持距离；
+      //    角距过近时朝远离方向转向，极近时淡出换位（禁止交会、禁止回折重叠）
       let avoidTurn = 0
-      let minDot = -1
-      for (const o of this.ribbons) {
-        if (o === s) continue
-        const sd = o.sampleDirs
-        const n = o.sampleCount
-        let best = -2, bestI = -1
-        for (let i = 0; i < n; i++) {
-          const k = i * 3
-          const dot = nx0 * sd[k] + ny0 * sd[k + 1] + nz0 * sd[k + 2]
-          if (dot > best) { best = dot; bestI = i }
+      if (s.fadeDir === 0) {
+        const cosStart = Math.cos(SEP_START), cosReset = Math.cos(SEP_RESET)
+        const cosSelfStart = Math.cos(SELF_SEP_START), cosSelfReset = Math.cos(SELF_SEP_RESET)
+        // 1a) 对另一股气流
+        for (const o of this.ribbons) {
+          if (o === s) continue
+          const sd = o.sampleDirs
+          const n = o.sampleCount
+          let best = -2, bestI = -1
+          for (let i = 0; i < n; i++) {
+            const k = i * 3
+            const dot = nx0 * sd[k] + ny0 * sd[k + 1] + nz0 * sd[k + 2]
+            if (dot > best) { best = dot; bestI = i }
+          }
+          if (bestI < 0) continue
+          if (best > cosReset) { s.fadeDir = -1; break }
+          if (best > cosStart) {
+            const k = bestI * 3
+            const px = sd[k], py = sd[k + 1], pz = sd[k + 2]
+            const dotp = nx0 * px + ny0 * py + nz0 * pz
+            let ax = nx0 - px * dotp, ay = ny0 - py * dotp, az = nz0 - pz * dotp
+            const ad = ax * nx0 + ay * ny0 + az * nz0
+            ax -= nx0 * ad; ay -= ny0 * ad; az -= nz0 * ad
+            const al = Math.hypot(ax, ay, az)
+            if (al > 1e-6) {
+              ax /= al; ay /= al; az /= al
+              const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
+              const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
+              const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
+              const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
+              const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
+              const urgency = Math.min(1.6, (SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SEP_START + 0.3)
+              avoidTurn += ang * 1.2 * urgency
+            }
+          }
         }
-        if (bestI < 0) continue
-        if (best > minDot) minDot = best
-        if (best > Math.cos(SEP_START)) {
-          const k = bestI * 3
-          const px = sd[k], py = sd[k + 1], pz = sd[k + 2]
-          // 从对方指向自己的切向排斥方向
-          const dotp = nx0 * px + ny0 * py + nz0 * pz
-          let ax = nx0 - px * dotp, ay = ny0 - py * dotp, az = nz0 - pz * dotp
-          const ad = ax * nx0 + ay * ny0 + az * nz0
-          ax -= nx0 * ad; ay -= ny0 * ad; az -= nz0 * ad
-          const al = Math.hypot(ax, ay, az)
-          if (al > 1e-6) {
-            ax /= al; ay /= al; az /= al
-            const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
-            const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
-            const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
-            const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
-            const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
-            const urgency = Math.min(1.6, (SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SEP_START + 0.3)
-            avoidTurn += ang * 1.2 * urgency
+        // 1b) 对自身旧路径（跳过头部附近最近段）：防止绕回形成回折
+        if (s.fadeDir === 0) {
+          let best = -2, bestI = -1
+          for (let i = SELF_SKIP; i < PATH_POINTS; i += 6) {
+            const k = i * 3
+            const dot = nx0 * d[k] + ny0 * d[k + 1] + nz0 * d[k + 2]
+            if (dot > best) { best = dot; bestI = k }
+          }
+          if (bestI >= 0) {
+            if (best > cosSelfReset) {
+              s.fadeDir = -1
+            } else if (best > cosSelfStart) {
+              const px = d[bestI], py = d[bestI + 1], pz = d[bestI + 2]
+              const dotp = nx0 * px + ny0 * py + nz0 * pz
+              let ax = nx0 - px * dotp, ay = ny0 - py * dotp, az = nz0 - pz * dotp
+              const ad = ax * nx0 + ay * ny0 + az * nz0
+              ax -= nx0 * ad; ay -= ny0 * ad; az -= nz0 * ad
+              const al = Math.hypot(ax, ay, az)
+              if (al > 1e-6) {
+                ax /= al; ay /= al; az /= al
+                const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
+                const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
+                const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
+                const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
+                const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
+                const urgency = Math.min(1.6, (SELF_SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SELF_SEP_START + 0.3)
+                avoidTurn += ang * 1.5 * urgency
+              }
+            }
           }
         }
       }
-      // 距离近到阈值以下：直接重置该气流到远端，彻底避免交会
-      if (minDot > Math.cos(SEP_RESET)) {
-        s.age = 0
-        s.life = 26 + Math.random() * 18
-        this._resetPath(s)
-        s.curSpeed = s.speed
-        for (const p of s.particles) p.k = Math.random() * (PATH_POINTS - 2)
-        continue
-      }
 
-      // 1b) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
+      // 1c) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
       let turn = Math.sin(time * 0.13 + s.phase) * 0.028 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.010
       turn += Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, avoidTurn))
       turn = Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, turn))
@@ -406,9 +451,12 @@ export class WindField {
         const sy = dz * tx - dx * tz
         const sz = dx * ty - dy * tx
 
-        // 切平面内的柔和摆动偏移（幅度随宽度同步 ×2）
-        const w1 = (p.lat1 + 0.036 * Math.sin(time * 1.6 + p.phase) * p.wobble) * p.wobble
-        const w2 = p.lat2 + 0.032 * Math.cos(time * 1.25 + p.phase * 1.7) * p.wobble
+        // 宽度呼吸：沿路径的散开/聚拢波（聚拢时贴紧中心线，散开时大幅展宽），
+        // 波峰随气流方向缓慢传播，让气流边流动边自然收放
+        const wave = 0.28 + 0.87 * (0.5 + 0.5 * Math.sin(time * 0.55 + kk * 0.011 + s.breathPhase))
+        // 切平面内的柔和摆动偏移
+        const w1 = (p.lat1 * wave + 0.036 * Math.sin(time * 1.6 + p.phase) * p.wobble) * p.wobble
+        const w2 = p.lat2 * wave + 0.032 * Math.cos(time * 1.25 + p.phase * 1.7) * p.wobble
         let ox = dx + tx * w1 + sx * w2
         let oy = dy + ty * w1 + sy * w2
         let oz = dz + tz * w1 + sz * w2
@@ -418,7 +466,7 @@ export class WindField {
         const u = Math.max(0, Math.min(1, kk / (PATH_POINTS - 1)))
         const fade = Math.pow(Math.max(0, Math.sin(Math.PI * u)), 0.85)
         const flick = 0.72 + 0.28 * Math.sin(time * 2.3 + p.seed)
-        const a = fade * flick
+        const a = fade * flick * s.fade
         const alt = p.alt + 0.025 * Math.sin(time * 1.7 + p.phase)
         // 严格在星球外表之上：取（局部表面 + 高度）与（隆起最大半径 + 高度）的较大值，
         // 保证不规则山丘处粒子也绝不闯入星球模型内部
@@ -472,7 +520,7 @@ export class WindField {
       }
       if (bestI < 0 || best < 0.55) continue
       const o = bestI * 3
-      const infl = Math.exp((best - 1) / SPREAD) * (s.curSpeed || s.speed) * 3.2
+      const infl = Math.exp((best - 1) / SPREAD) * (s.curSpeed || s.speed) * 3.2 * (s.fade ?? 1)
       wx += sh[o] * infl
       wy += sh[o + 1] * infl
       wz += sh[o + 2] * infl
