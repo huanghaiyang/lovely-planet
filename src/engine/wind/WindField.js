@@ -13,11 +13,11 @@ import * as THREE from 'three'
 import { surfaceRadius } from '../../planet/sphereSurface.js'
 
 const RIBBONS = 2
-const PATH_POINTS = 200       // 每片风带的路径采样点数
-const SAMPLE_STEP = 5         // 受风采样时沿路径每 5 个点取一个
+const PATH_POINTS = 800       // 每片风带的路径采样点数（拉长整片风）
+const SAMPLE_STEP = 10        // 受风采样时沿路径每 10 个点取一个
 const RIBBON_WIDTH = 0.72     // 风带最大宽度（世界单位）
 const RIBBON_HEIGHT = 0.20    // 离绒面的悬浮高度
-const TILE_U = 4              // 贴图沿路径方向的平铺次数
+const TILE_U = 2              // 贴图沿路径方向的平铺次数（长条纹理沿风带流动方向拉伸）
 const SPREAD = 0.15           // 受风影响角宽（略放宽，风过之处毛发可见摆动）
 
 function randUnit() {
@@ -46,16 +46,16 @@ function randomTangent(n) {
 /** 手绘丝缕风纹贴图：横向柔和气流纹理，上下边缘渐隐，水平可平铺 */
 function makeWindCanvas() {
   if (typeof document === 'undefined') return null
-  const W = 512, H = 128
+  const W = 1024, H = 128
   const cv = document.createElement('canvas')
   cv.width = W; cv.height = H
   const ctx = cv.getContext('2d')
   ctx.clearRect(0, 0, W, H)
 
-  // 一层柔和的丝带底光：密度减半（9 → 5 条）
+  // 一层柔和的丝带底光：密度减半（9 → 5 条），长波平缓无锯齿
   for (let i = 0; i < 5; i++) {
     const y0 = 26 + Math.random() * 76
-    const amp = 6 + Math.random() * 12
+    const amp = 4 + Math.random() * 8
     const phase = Math.random() * Math.PI * 2
     const thick = 12 + Math.random() * 18
     ctx.strokeStyle = `rgba(255,255,255,${(0.07 + Math.random() * 0.07).toFixed(3)})`
@@ -63,9 +63,9 @@ function makeWindCanvas() {
     ctx.lineCap = 'round'
     for (const ox of [-W, 0, W]) {
       ctx.beginPath()
-      for (let x = 0; x <= W; x += 10) {
+      for (let x = 0; x <= W; x += 16) {
         const ph = (x / W) * Math.PI * 2 + phase
-        const y = y0 + Math.sin(ph) * amp + Math.sin(ph * 2.1 + 1.3) * amp * 0.35
+        const y = y0 + Math.sin(ph) * amp + Math.sin(2 * ph + 1.3) * amp * 0.22
         if (x === 0) ctx.moveTo(x + ox, y)
         else ctx.lineTo(x + ox, y)
       }
@@ -73,22 +73,21 @@ function makeWindCanvas() {
     }
   }
 
-  // 手绘丝缕：清晰的风纹细线，密度减半（42 → 21 条）
+  // 手绘丝缕：清晰的风纹细线，密度减半（42 → 21 条），整周期正弦保证平铺无缝
   for (let i = 0; i < 21; i++) {
     const y0 = 14 + Math.random() * 100
-    const amp = 3 + Math.random() * 9
-    const freq = 1 + Math.floor(Math.random() * 2)
+    const amp = 2 + Math.random() * 5
     const phase = Math.random() * Math.PI * 2
-    const thick = 1 + Math.random() * 2.6
-    const alpha = 0.24 + Math.random() * 0.34
+    const thick = 1 + Math.random() * 2.4
+    const alpha = 0.22 + Math.random() * 0.3
     ctx.strokeStyle = `rgba(255,255,255,${alpha.toFixed(3)})`
     ctx.lineWidth = thick
     ctx.lineCap = 'round'
     for (const ox of [-W, 0, W]) {
       ctx.beginPath()
-      for (let x = 0; x <= W; x += 8) {
-        const ph = (x / W) * Math.PI * 2 * freq + phase
-        const y = y0 + Math.sin(ph) * amp + Math.sin(ph * 2.3 + 1.1) * amp * 0.35
+      for (let x = 0; x <= W; x += 16) {
+        const ph = (x / W) * Math.PI * 2 + phase
+        const y = y0 + Math.sin(ph) * amp + Math.sin(2 * ph + 1.1) * amp * 0.22
         if (x === 0) ctx.moveTo(x + ox, y)
         else ctx.lineTo(x + ox, y)
       }
@@ -130,6 +129,7 @@ export class WindField {
         dirs,
         heading: [1, 0, 0],
         speed: 0.31 + Math.random() * 0.14,
+        curSpeed: 0.25,
         phase: Math.random() * Math.PI * 2,
         widthPhase: Math.random() * Math.PI * 2,
         age: 0,
@@ -141,6 +141,7 @@ export class WindField {
         initDir: r === 0 ? [0.42, 0.18, 0.89] : null
       }
       this._resetPath(s)
+      s.curSpeed = s.speed
 
       // 每片风一条独立纹理（同 canvas 克隆），各自滚动偏移
       let tex
@@ -213,10 +214,12 @@ export class WindField {
     s.dirs[0] = d0[0]; s.dirs[1] = d0[1]; s.dirs[2] = d0[2]
     const h = [h0[0], h0[1], h0[2]]
     const d = [d0[0], d0[1], d0[2]]
-    const step = 0.014 // 路径点间角步长
+    const step = (s.speed * 0.675) / (3.3 * 60) // 路径点间角步长（与匀速推进时的点距一致）
     for (let k = 1; k < PATH_POINTS; k++) {
-      // 反向（尾部方向）游走：航向缓慢摆动，形成自然 S 形风带
-      const ang = Math.sin(k * 0.045 + s.phase) * 0.022 + Math.sin(k * 0.02 + s.phase * 1.7) * 0.012
+      // 反向（尾部方向）铺开：每步只转极小的角度（曲率半径远大于星球半径），
+      // 只走大半径平缓弧线，禁止急转与小圈
+      const curv = 0.30 + 0.12 * Math.sin(k * 0.02 + s.phase) + 0.05 * Math.sin(k * 0.045 + s.phase * 1.7)
+      const ang = step * curv
       const ca = Math.cos(ang), sa = Math.sin(ang)
       const cx = d[1] * h[2] - d[2] * h[1]
       const cy = d[2] * h[0] - d[0] * h[2]
@@ -246,13 +249,14 @@ export class WindField {
         s.age = 0
         s.life = 26 + Math.random() * 18
         s.speed = 0.31 + Math.random() * 0.14
+        s.curSpeed = s.speed
         s.phase = Math.random() * Math.PI * 2
         this._resetPath(s)
       }
 
       const d = s.dirs
-      // 1) 头部航向随机游走（低频转向）
-      const turn = Math.sin(time * 0.21 + s.phase) * 0.16 + Math.sin(time * 0.43 + s.phase * 1.7) * 0.07
+      // 1) 头部航向随机游走：转向角速度上限约 0.06 rad/s，只能走大半径缓弯
+      const turn = Math.sin(time * 0.13 + s.phase) * 0.045 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.018
       const a = turn * h
       const ca = Math.cos(a), sa = Math.sin(a)
       const nx0 = d[0], ny0 = d[1], nz0 = d[2]
@@ -268,8 +272,13 @@ export class WindField {
       s.heading[0] = hx / hl; s.heading[1] = hy / hl; s.heading[2] = hz / hl
 
       // 2) 头部沿球面前进：角速度 = 线速度 / 半径
+      //    速度随时间起伏（阵风感，0.35~1.0 倍基准速度），不做匀速运动
+      const g1 = 0.5 + 0.5 * Math.sin(time * 0.43 + s.phase)
+      const g2 = 0.75 + 0.25 * Math.sin(time * 0.17 + s.phase * 2.1)
+      const mod = 0.35 + 0.65 * g1 * g2
+      s.curSpeed = s.speed * mod
       const r0 = surfaceRadius([nx0, ny0, nz0]) + RIBBON_HEIGHT
-      const adv = (s.speed / r0) * h
+      const adv = (s.curSpeed / r0) * h
       let mx = nx0 + s.heading[0] * adv
       let my = ny0 + s.heading[1] * adv
       let mz = nz0 + s.heading[2] * adv
@@ -284,8 +293,8 @@ export class WindField {
       }
       d[0] = mx; d[1] = my; d[2] = mz
 
-      // 4) 贴图流动：纹理沿路径向头部方向滚动
-      s.tex.offset.x = (s.tex.offset.x + h * 0.275) % 1
+      // 4) 贴图流动：纹理沿路径向头部方向滚动，滚动速度随阵风起伏
+      s.tex.offset.x = (s.tex.offset.x + h * 0.275 * mod) % 1
     }
 
     this._rebuildRibbons()
@@ -373,7 +382,7 @@ export class WindField {
       }
       if (bestI < 0 || best < 0.55) continue
       const o = bestI * 3
-      const infl = Math.exp((best - 1) / SPREAD) * s.speed * 3.2
+      const infl = Math.exp((best - 1) / SPREAD) * (s.curSpeed || s.speed) * 3.2
       wx += sh[o] * infl
       wy += sh[o + 1] * infl
       wz += sh[o + 2] * infl
