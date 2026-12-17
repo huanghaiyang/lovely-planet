@@ -13,9 +13,9 @@ import { STRANDS, NODES } from './particles.js'
  * @param {Float32Array} restLen 每段静止节长
  * @param {number} iterations 迭代轮数
  */
-export function projectLength(pos, restLen, iterations = 2) {
+export function projectLength(pos, restLen, iterations = 2, start = 0, end = STRANDS) {
   for (let k = 0; k < iterations; k++) {
-    for (let i = 0; i < STRANDS; i++) {
+    for (let i = start; i < end; i++) {
       for (let j = 1; j < NODES; j++) {
         const po = (i * NODES + j - 1) * 3
         const co = (i * NODES + j) * 3
@@ -38,13 +38,12 @@ export function projectLength(pos, restLen, iterations = 2) {
   }
 }
 
-/** 把质点钳制在绒面之上，避免发丝穿入星球内部 */
-export function clampAboveSurface(pos, o, surfaceRadius) {
+/** 把质点钳制在绒面之上，避免发丝穿入星球内部；minR 为发根处绒面半径 + 余量 */
+export function clampAboveSurface(pos, o, minR) {
   const x = pos[o], y = pos[o + 1], z = pos[o + 2]
-  const d = Math.hypot(x, y, z) || 1e-6
-  const nx = x / d, ny = y / d, nz = z / d
-  const minR = surfaceRadius([nx, ny, nz]) + 0.005
-  if (d < minR) {
-    pos[o] = nx * minR; pos[o + 1] = ny * minR; pos[o + 2] = nz * minR
-  }
+  const d2 = x * x + y * y + z * z
+  if (d2 >= minR * minR) return
+  const d = Math.sqrt(d2) || 1e-6
+  const s = minR / d
+  pos[o] = x * s; pos[o + 1] = y * s; pos[o + 2] = z * s
 }

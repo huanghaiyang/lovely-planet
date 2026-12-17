@@ -29,6 +29,9 @@ export class HairSystem {
       this._buildLayer(0, UNDER_STRANDS, LAYER_UNDER),
       this._buildLayer(UNDER_STRANDS, TIP_STRANDS, 1)
     ]
+
+    // 底绒为静态毛毯层：初始位置写入一次后不再逐帧更新
+    for (const layer of this._layers) this._writePositions(layer)
   }
 
   /** 构建某一层的 LineSegments 几何体与材质 */
@@ -45,7 +48,7 @@ export class HairSystem {
     const material = new THREE.LineBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: isUnder ? 0.85 : 0.72,
+      opacity: isUnder ? 0.9 : 0.62,
       depthWrite: false
     })
 
@@ -63,8 +66,11 @@ export class HairSystem {
 
   update(dt) {
     this.time += dt
-    this.solver.step(dt, this.time, surfaceRadius)
-    for (const layer of this._layers) this._writePositions(layer)
+    // 只求解并写回毛尖层；底绒静态
+    this.solver.step(dt, this.time, UNDER_STRANDS, STRANDS)
+    for (const layer of this._layers) {
+      if (!layer.isUnder) this._writePositions(layer)
+    }
   }
 
   /**
@@ -92,13 +98,13 @@ export class HairSystem {
 
         let c0, c1
         if (isUnder) {
-          // 底绒：根部略压深，发梢轻提，整体保留地形色
-          c0 = baseC.clone().lerp(deep, (1 - f0) * 0.18).lerp(white, 0.06 + 0.10 * f0)
-          c1 = baseC.clone().lerp(deep, (1 - f1) * 0.18).lerp(white, 0.06 + 0.10 * f1)
+          // 底绒（毛毯层）：根部略压深、发梢轻提，保留地形色
+          c0 = baseC.clone().lerp(deep, (1 - f0) * 0.20).lerp(white, 0.04 + 0.08 * f0)
+          c1 = baseC.clone().lerp(deep, (1 - f1) * 0.20).lerp(white, 0.04 + 0.08 * f1)
         } else {
-          // 毛尖：向奶白过渡更明显，带一点暖黄高光
-          c0 = baseC.clone().lerp(white, 0.16 + 0.26 * f0).offsetHSL(0, -0.02 * f0, 0.06 * f0)
-          c1 = baseC.clone().lerp(white, 0.16 + 0.26 * f1).offsetHSL(0, -0.02 * f1, 0.06 * f1)
+          // 毛尖（蒲公英绒毛层）：向奶白过渡更明显，发梢带暖白高光
+          c0 = baseC.clone().lerp(white, 0.20 + 0.34 * f0).offsetHSL(0, -0.02 * f0, 0.05 * f0)
+          c1 = baseC.clone().lerp(white, 0.20 + 0.34 * f1).offsetHSL(0, -0.02 * f1, 0.05 * f1)
         }
 
         colArr[v] = c0.r; colArr[v + 1] = c0.g; colArr[v + 2] = c0.b

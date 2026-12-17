@@ -20,22 +20,30 @@ export class HairSolverCore {
     this._w = [0, 0, 0]
   }
 
-  step(dt, time, surfaceRadius) {
+  /**
+   * 推进 [start, end) 区间的发丝。底绒（毛毯层）保持静止姿态不参与逐帧求解，
+   * 只对毛尖层积分，从而在 4 万根发丝下仍保持较低开销。
+   */
+  step(dt, time, start = 0, end = STRANDS) {
     const h = Math.min(dt, 0.033)
     const p = this.p
-    const { rest, normal, pos, vel, seed, stiffness, windScale, layer } = p
+    const { rest, normal, pos, vel, seed, stiffness, windScale, layer, surfaceR } = p
     const w = this._w
 
-    for (let i = 0; i < STRANDS; i++) {
+    for (let i = start; i < end; i++) {
       const n3 = i * 3
       const nx = normal[n3], ny = normal[n3 + 1], nz = normal[n3 + 2]
       const stiff = stiffness[i]
       const ws = windScale[i]
       const damping = layer[i] === LAYER_UNDER ? DAMPING_UNDER : DAMPING_TIP
 
-      // 风场每根发丝只采样一次（按中段权重），节点间按高度线性放大，
-      // 避免逐节点重复三角函数，降低求解开销。
-      this.wind.sample(seed[i], time, 1, ws, w)
+      // 底绒几乎不受风：跳过风场采样（省去大部分三角函数的开销）。
+      if (ws < 0.05) {
+        w[0] = 0; w[1] = 0; w[2] = 0
+      } else {
+        // 风场每根发丝只采样一次，节点间按高度线性放大
+        this.wind.sample(seed[i], time, 1, ws, w)
+      }
 
       for (let j = 1; j < NODES; j++) {
         const o = (i * NODES + j) * 3
@@ -65,11 +73,12 @@ export class HairSolverCore {
       }
     }
 
-    projectLength(pos, p.restLen, ITERATIONS)
+    projectLength(pos, p.restLen, ITERATIONS, start, end)
 
-    for (let i = 0; i < STRANDS; i++) {
+    for (let i = start; i < end; i++) {
+      const minR = surfaceR[i] + 0.005
       for (let j = 1; j < NODES; j++) {
-        clampAboveSurface(pos, (i * NODES + j) * 3, surfaceRadius)
+        clampAboveSurface(pos, (i * NODES + j) * 3, minR)
       }
     }
   }

@@ -23,7 +23,7 @@ onUnmounted(() => scene?.dispose())
     <canvas ref="canvasRef" class="planet-canvas"></canvas>
     <div class="hud">
       <span class="title">Lovely Planet</span>
-      <span class="hint">点击小绒球沿球面抛出 · 星球会缓慢自转</span>
+      <span class="hint">滚轮 / 双指缩放 · 星球会缓慢自转</span>
       <span class="backend">{{ backendLabel }}</span>
     </div>
   </div>
