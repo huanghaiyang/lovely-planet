@@ -1,28 +1,87 @@
 // ============================================================================
-// 软体毛发系统 · 渲染门面（双层绒面）
+// 软体毛发系统 · 渲染门面（按簇解算 + 视觉剔除 + GPU 位移）
 // ----------------------------------------------------------------------------
-// 持有质点布局、风场与求解核心；每帧把求解出的发丝节点写入两层
-// LineSegments 缓冲：UNDER 短密底绒（高不透明度、偏深饱和）填充轮廓，
-// TIP 细长毛尖（低不透明度、偏奶白提亮）表现发梢层次。公共接口保持不变：
-// group / setWind / update / dispose。质点见 particles.js，约束见
-// constraints.js，风场见 wind.js，积分求解见 solver.js。
+// 静态直线发丝一次性写入 LineSegments 缓冲；逐帧只做：
+//   1) 簇级可见性剔除：把每簇方向/位置变换到世界空间，做视锥包围球测试
+//      与球面地平线遮挡测试，被剔除的簇标记为不可见；
+//   2) 簇级风动求解：对可见簇积分弹簧-阻尼偏移（solver.js）；
+//   3) 把簇偏移 + 可见性写入一张 CLUSTERS×1 的浮点状态纹理；
+// 顶点着色器按 aDisp（簇编号、摆幅×高度）取状态把发丝顶点平移，
+// 不可见簇的顶点直接裁剪掉。公共接口：group / update / dispose。
 // ============================================================================
 import * as THREE from 'three'
-import { surfaceRadius, surfaceColor } from '../../planet/sphereSurface.js'
+import { surfaceRadius, surfaceColor, PALETTE } from '../../planet/sphereSurface.js'
 import {
-  STRANDS, NODES, UNDER_STRANDS, TIP_STRANDS, LAYER_UNDER, HairParticles
+  CLUSTERS, STRANDS, NODES, UNDER_STRANDS, TIP_STRANDS, LAYER_UNDER, HairParticles
 } from './particles.js'
-import { HairWind } from './wind.js'
 import { HairSolverCore } from './solver.js'
 
+const VERT = `
+attribute vec2 aDisp;
+uniform sampler2D uState;
+uniform float uClusters;
+varying vec3 vColor;
+varying float vDepth;
+void main() {
+  vec4 st = texture2D(uState, vec2((aDisp.x + 0.5) / uClusters, 0.5));
+  if (st.a < 0.5) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vColor = vec3(0.0);
+    vDepth = 0.0;
+    return;
+  }
+  vec3 p = position + st.rgb * aDisp.y;
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  vDepth = -mv.z;
+  vColor = color;
+  gl_Position = projectionMatrix * mv;
+}
+`
+
+const FRAG = `
+uniform float uOpacity;
+uniform vec3 uFogColor;
+uniform float uFogNear;
+uniform float uFogFar;
+varying vec3 vColor;
+varying float vDepth;
+void main() {
+  float fogF = smoothstep(uFogNear, uFogFar, vDepth);
+  vec3 c = mix(vColor, uFogColor, fogF);
+  gl_FragColor = vec4(c, uOpacity * (1.0 - fogF * 0.5));
+}
+`
+
+// 视锥剔除用的簇包围球半径：簇角半径×最大地形半径 + 最长毛尖 + 最大摆幅
+const CLUSTER_BOUND_R = 0.95
+// 地平线遮挡测试的余量（避免边缘簇被误剔）
+const HORIZON_MARGIN = 0.08
+
 export class HairSystem {
-  constructor() {
+  /**
+   * @param {{sample:(dir:number[], time:number, out:number[])=>void}} wind 风场采样器
+   */
+  constructor(wind) {
     this.group = new THREE.Group()
     this.particles = new HairParticles()
-    this.wind = new HairWind()
-    this.solver = new HairSolverCore(this.particles, this.wind)
+    this.wind = wind
+    this.solver = new HairSolverCore(this.particles, wind)
     this.time = 0
-    this._acc = 0
+
+    // 簇状态纹理：RGB=簇偏移，A=可见性
+    this._state = new Float32Array(CLUSTERS * 4)
+    for (let c = 0; c < CLUSTERS; c++) this._state[c * 4 + 3] = 1
+    this._stateTex = new THREE.DataTexture(this._state, CLUSTERS, 1, THREE.RGBAFormat, THREE.FloatType)
+    this._stateTex.magFilter = THREE.NearestFilter
+    this._stateTex.minFilter = THREE.NearestFilter
+    this._stateTex.generateMipmaps = false
+    this._stateTex.needsUpdate = true
+
+    this._vis = new Uint8Array(CLUSTERS).fill(1)
+    this._frustum = new THREE.Frustum()
+    this._projScreen = new THREE.Matrix4()
+    this._rot3 = new THREE.Matrix3()
+    this._sphere = new THREE.Sphere()
 
     this.particles.seedSurface(surfaceRadius, surfaceColor)
 
@@ -31,107 +90,170 @@ export class HairSystem {
       this._buildLayer(UNDER_STRANDS, TIP_STRANDS, 1)
     ]
 
-    // 底绒为静态毛毯层：初始位置写入一次后不再逐帧更新
-    for (const layer of this._layers) this._writePositions(layer)
+    // 静态姿态一次性写入缓冲，此后不再上传位置
+    for (const layer of this._layers) {
+      this._writeStaticPositions(layer)
+      layer.geometry.attributes.position.needsUpdate = true
+    }
   }
 
-  /** 构建某一层的 LineSegments 几何体与材质 */
+  /** 构建某一层的 LineSegments（静态位置 + 颜色 + aDisp 属性 + 自定义着色器） */
   _buildLayer(start, count, layer) {
     const segs = count * (NODES - 1)
-    const posArr = new Float32Array(segs * 2 * 3)
-    const colArr = new Float32Array(segs * 2 * 3)
+    const verts = segs * 2
+    const posArr = new Float32Array(verts * 3)
+    const colArr = new Float32Array(verts * 3)
+    const dispArr = new Float32Array(verts * 2)
 
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.BufferAttribute(posArr, 3))
     geometry.setAttribute('color', new THREE.BufferAttribute(colArr, 3))
+    geometry.setAttribute('aDisp', new THREE.BufferAttribute(dispArr, 2))
 
     const isUnder = layer === LAYER_UNDER
-    const material = new THREE.LineBasicMaterial({
+    const material = new THREE.ShaderMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: isUnder ? 0.92 : 0.58,
-      depthWrite: false
+      depthWrite: false,
+      uniforms: {
+        uState: { value: this._stateTex },
+        uClusters: { value: CLUSTERS },
+        uOpacity: { value: isUnder ? 0.92 : 0.58 },
+        uFogColor: { value: new THREE.Color(PALETTE.sky) },
+        uFogNear: { value: 14 },
+        uFogFar: { value: 30 }
+      },
+      vertexShader: VERT,
+      fragmentShader: FRAG
     })
 
     const lines = new THREE.LineSegments(geometry, material)
-    lines.frustumCulled = false
+    lines.frustumCulled = false // 剔除已在簇级完成
     this.group.add(lines)
 
-    this._fillColors(colArr, start, count, isUnder)
+    this._fillAttributes(colArr, dispArr, start, count, isUnder)
     return { start, count, lines, geometry, material, isUnder }
   }
 
-  setWind(x, y, z) {
-    this.wind.setBase(x, y, z)
+  update(dt, time, camera = null) {
+    this.time += dt
+
+    // 1) 视觉剔除：视锥 + 球面地平线
+    if (camera) this._computeVisibility(camera)
+
+    // 2) 簇级风动求解（仅可见簇）
+    this.solver.step(dt, time, this._vis)
+
+    // 3) 状态纹理写回
+    const st = this._state
+    const off = this.solver.offset
+    const vis = this._vis
+    for (let c = 0; c < CLUSTERS; c++) {
+      const o = c * 3, s = c * 4
+      st[s] = off[o]; st[s + 1] = off[o + 1]; st[s + 2] = off[o + 2]
+      st[s + 3] = vis[c] ? 1 : 0
+    }
+    this._stateTex.needsUpdate = true
   }
 
-  update(dt) {
-    this.time += dt
-    // 只求解并写回毛尖层（30Hz 步进，降低每帧开销）；底绒静态
-    this._acc += dt
-    if (this._acc >= 1 / 30) {
-      this.solver.step(this._acc, this.time, UNDER_STRANDS, STRANDS)
-      this._acc = 0
-      for (const layer of this._layers) {
-        if (!layer.isUnder) this._writePositions(layer)
-      }
+  _computeVisibility(camera) {
+    camera.updateMatrixWorld()
+    this.group.updateWorldMatrix(true, false)
+
+    this._projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    this._frustum.setFromProjectionMatrix(this._projScreen)
+    this._rot3.setFromMatrix4(this.group.matrixWorld)
+
+    const m = this._rot3.elements
+    const camPos = camera.position
+    const camDist = Math.hypot(camPos.x, camPos.y, camPos.z) || 1
+    const cxw = camPos.x / camDist, cyw = camPos.y / camDist, czw = camPos.z / camDist
+
+    const center = this.particles.center
+    const clusterR = this.particles.clusterR
+    const vis = this._vis
+    const sph = this._sphere
+
+    for (let c = 0; c < CLUSTERS; c++) {
+      const o = c * 3
+      const lx = center[o], ly = center[o + 1], lz = center[o + 2]
+      // 局部方向旋转到世界空间（星球组只做旋转）
+      const wx = m[0] * lx + m[3] * ly + m[6] * lz
+      const wy = m[1] * lx + m[4] * ly + m[7] * lz
+      const wz = m[2] * lx + m[5] * ly + m[8] * lz
+
+      // 球面地平线：面向相机的球冠才可能可见（背面被星球基底遮挡）
+      const facing = wx * cxw + wy * cyw + wz * czw
+      const horizon = clusterR[c] / camDist - HORIZON_MARGIN
+      if (facing < horizon) { vis[c] = 0; continue }
+
+      // 视锥包围球测试
+      const r = clusterR[c]
+      sph.center.set(wx * r, wy * r, wz * r)
+      sph.radius = CLUSTER_BOUND_R
+      vis[c] = this._frustum.intersectsSphere(sph) ? 1 : 0
     }
   }
 
   /**
-   * 根 → 中 → 尖渐变：底绒偏深饱和，毛尖向奶白/浅黄提亮。
-   * 颜色按层在初始化时一次性写入（不随帧变化）。
+   * 根 → 尖渐变配色 + aDisp 属性（簇编号、摆幅系数×节点高度）。
+   * 颜色按层在初始化时一次写入。
    */
-  _fillColors(colArr, start, count, isUnder) {
+  _fillAttributes(colArr, dispArr, start, count, isUnder) {
     const baseC = new THREE.Color()
     const white = new THREE.Color(0xfff8f0)
     const deep = new THREE.Color(0x5fc74e)
+    const p = this.particles
+    const totalVerts = count * (NODES - 1) * 2
+    let cIdx = 0
+    let dIdx = 0
 
     for (let k = 0; k < count; k++) {
       const i = start + k
       const ro = i * 3
-      baseC.setRGB(
-        this.particles.baseCol[ro],
-        this.particles.baseCol[ro + 1],
-        this.particles.baseCol[ro + 2]
-      )
+      baseC.setRGB(p.baseCol[ro], p.baseCol[ro + 1], p.baseCol[ro + 2])
+      const ci = p.clusterOf(i)
+      const sw = p.sway[i]
 
       for (let j = 0; j < NODES - 1; j++) {
-        const v = (k * (NODES - 1) + j) * 6
         const f0 = j / (NODES - 1)
         const f1 = (j + 1) / (NODES - 1)
 
         let c0, c1
         if (isUnder) {
-          // 底绒（毛毯层）：根部略压深、发梢轻提，保留地形色
           c0 = baseC.clone().lerp(deep, (1 - f0) * 0.20).lerp(white, 0.04 + 0.08 * f0)
           c1 = baseC.clone().lerp(deep, (1 - f1) * 0.20).lerp(white, 0.04 + 0.08 * f1)
         } else {
-          // 毛尖（蒲公英绒毛层）：向奶白过渡更明显，发梢带暖白高光
           c0 = baseC.clone().lerp(white, 0.20 + 0.34 * f0).offsetHSL(0, -0.02 * f0, 0.05 * f0)
           c1 = baseC.clone().lerp(white, 0.20 + 0.34 * f1).offsetHSL(0, -0.02 * f1, 0.05 * f1)
         }
 
-        colArr[v] = c0.r; colArr[v + 1] = c0.g; colArr[v + 2] = c0.b
-        colArr[v + 3] = c1.r; colArr[v + 4] = c1.g; colArr[v + 5] = c1.b
+        colArr[cIdx++] = c0.r; colArr[cIdx++] = c0.g; colArr[cIdx++] = c0.b
+        colArr[cIdx++] = c1.r; colArr[cIdx++] = c1.g; colArr[cIdx++] = c1.b
+
+        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw * f0
+        dispArr[dIdx++] = ci; dispArr[dIdx++] = sw * f1
       }
+    }
+    if (cIdx !== totalVerts * 3 || dIdx !== totalVerts * 2) {
+      throw new Error('毛发属性填充长度不符')
     }
   }
 
-  _writePositions(layer) {
+  /** 把静止姿态写入某层的位置缓冲（仅初始化时调用一次） */
+  _writeStaticPositions(layer) {
     const out = layer.geometry.attributes.position.array
-    const pos = this.particles.pos
+    const rest = this.particles.rest
     let v = 0
     for (let k = 0; k < layer.count; k++) {
       const i = layer.start + k
       for (let j = 0; j < NODES - 1; j++) {
         const a = (i * NODES + j) * 3
         const b = (i * NODES + j + 1) * 3
-        out[v++] = pos[a]; out[v++] = pos[a + 1]; out[v++] = pos[a + 2]
-        out[v++] = pos[b]; out[v++] = pos[b + 1]; out[v++] = pos[b + 2]
+        out[v++] = rest[a]; out[v++] = rest[a + 1]; out[v++] = rest[a + 2]
+        out[v++] = rest[b]; out[v++] = rest[b + 1]; out[v++] = rest[b + 2]
       }
     }
-    layer.geometry.attributes.position.needsUpdate = true
   }
 
   dispose() {
@@ -139,5 +261,6 @@ export class HairSystem {
       layer.geometry.dispose()
       layer.material.dispose()
     }
+    this._stateTex.dispose()
   }
 }

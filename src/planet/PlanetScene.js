@@ -7,6 +7,7 @@ import { createPlanetBase } from './fuzzy/planetSphere.js'
 import { PALETTE, PLANET_RADIUS, PLANET_GRAVITY } from './sphereSurface.js'
 import { createPhysicsWorld } from '../physics/wasmBridge.js'
 import { HairSystem } from '../engine/hair/HairSystem.js'
+import { WindField } from '../engine/wind/WindField.js'
 
 export class PlanetScene {
   constructor(canvas) {
@@ -61,9 +62,13 @@ export class PlanetScene {
     this.scene.add(this.planetGroup)
     this.planetGroup.add(createPlanetBase())
 
-    this.hair = new HairSystem()
+    // 风场：可见风带轨迹 + 毛发受风采样
+    this.windField = new WindField()
+    this.planetGroup.add(this.windField.group)
+
+    // 毛发：按簇解算 + 视觉剔除，受风来自风场
+    this.hair = new HairSystem(this.windField)
     this.planetGroup.add(this.hair.group)
-    this.hair.setWind(0.12, 0.04, 0.06)
 
     window.addEventListener('resize', this._onResize)
     this.canvas.addEventListener('contextmenu', this._onContextMenu)
@@ -171,11 +176,16 @@ export class PlanetScene {
 
   _tick() {
     const dt = Math.min(this.clock.getDelta(), 0.05)
+    const t = this.clock.elapsedTime
 
-    this.hair.update(dt)
-
-    // 星球缓慢自转
+    // 星球缓慢自转，先更新世界矩阵再让毛发做视觉剔除
     this.planetGroup.rotation.y += 0.05 * dt
+    this.planetGroup.updateMatrixWorld(true)
+
+    // 风场更新（可见风带轨迹），毛发按簇受风解算
+    this.windField.update(dt, t)
+    this.camera.updateMatrixWorld()
+    this.hair.update(dt, t, this.camera)
 
     this.renderer.render(this.scene, this.camera)
   }
@@ -190,5 +200,6 @@ export class PlanetScene {
     this.canvas.removeEventListener('pointerup', this._onPointerUp)
     this.canvas.removeEventListener('pointercancel', this._onPointerUp)
     this.hair?.dispose()
+    this.windField?.dispose()
   }
 }

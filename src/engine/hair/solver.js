@@ -1,85 +1,82 @@
 // ============================================================================
-// 毛发 · 质点弹簧求解核心
+// 毛发 · 簇级风动求解核心
 // ----------------------------------------------------------------------------
-// 半隐式欧拉积分：形状记忆弹簧拉回静止姿态（分层刚度）、指向球心的弱重力
-// 保持贴伏、分层风场扰动、分层阻尼；随后做距离约束投影与表面钳制。
-// 发根（j=0）固定在球面，不参与积分。渲染缓冲由门面读取。
+// 把球面毛发划分为 CLUSTERS 个簇，每个簇用一个弹簧-阻尼质点表示整体偏移：
+//   加速度 = -k·offset + F_wind(切向) - c·velocity
+// 半隐式欧拉积分，偏移量限幅后由渲染层通过顶点属性按发丝高度/摆幅系数
+// 铺开到簇内每根发丝——发根固定、发梢沿直线摆动，不弯曲、不需逐根求解。
+// 不可见的簇（视觉剔除后）直接冻结跳过，进一步降低开销。
 // ============================================================================
-import { STRANDS, NODES, LAYER_UNDER } from './particles.js'
-import { projectLength, clampAboveSurface } from './constraints.js'
+import { CLUSTERS } from './particles.js'
 
-const GRAVITY = 0.12
-const DAMPING_UNDER = 9.0   // 底绒硬挺、回稳快，几乎不余摆
-const DAMPING_TIP = 7.0    // 毛尖阻尼高，摆动迅速收敛
-const ITERATIONS = 1
+export const MAX_SWAY = 0.050   // 簇偏移最大幅值（世界单位）
+const STIFFNESS = 26.0          // 形状记忆弹簧刚度
+const DAMPING = 5.6             // 阻尼：风停后快速回稳，不余摆
+const WIND_GAIN = 0.78          // 风速 → 加速度增益
+const RADIAL_FACTOR = 0.08      // 径向分量只保留极小比例，主摆动沿切向
 
 export class HairSolverCore {
   constructor(particles, wind) {
     this.p = particles
     this.wind = wind
+    this.offset = new Float32Array(CLUSTERS * 3)   // 簇偏移向量
+    this.velocity = new Float32Array(CLUSTERS * 3) // 簇速度
     this._w = [0, 0, 0]
+    this._dir = [0, 0, 0]
   }
 
   /**
-   * 推进 [start, end) 区间的发丝。底绒（毛毯层）保持静止姿态不参与逐帧求解，
-   * 只对毛尖层积分，从而在 4 万根发丝下仍保持较低开销。
+   * 推进一帧簇级风动物理
+   * @param {number} dt 帧间隔
+   * @param {number} time 全局时间
+   * @param {Uint8Array|Float32Array|null} visible 每簇可见性标记（0 表示被剔除）
    */
-  step(dt, time, start = 0, end = STRANDS) {
+  step(dt, time, visible = null) {
     const h = Math.min(dt, 0.033)
-    const p = this.p
-    const { rest, normal, pos, vel, seed, stiffness, windScale, layer, surfaceR } = p
+    const center = this.p.center
+    const { offset, velocity, wind } = this
     const w = this._w
+    const d = this._dir
 
-    for (let i = start; i < end; i++) {
-      const n3 = i * 3
-      const nx = normal[n3], ny = normal[n3 + 1], nz = normal[n3 + 2]
-      const stiff = stiffness[i]
-      const ws = windScale[i]
-      const damping = layer[i] === LAYER_UNDER ? DAMPING_UNDER : DAMPING_TIP
+    for (let ci = 0; ci < CLUSTERS; ci++) {
+      if (visible && !visible[ci]) continue
 
-      // 底绒几乎不受风：跳过风场采样（省去大部分三角函数的开销）。
-      if (ws < 0.05) {
-        w[0] = 0; w[1] = 0; w[2] = 0
-      } else {
-        // 风场每根发丝只采样一次，节点间按高度线性放大
-        this.wind.sample(seed[i], time, 1, ws, w)
+      const o = ci * 3
+      d[0] = center[o]; d[1] = center[o + 1]; d[2] = center[o + 2]
+
+      // 簇中心方向采样风速
+      wind.sample(d, time, w)
+
+      // 风拆成切向 + 径向：主摆动沿球面切向，径向仅保留极小比例
+      const wr = d[0] * w[0] + d[1] * w[1] + d[2] * w[2]
+      const fx = (w[0] - d[0] * wr + d[0] * wr * RADIAL_FACTOR) * WIND_GAIN
+      const fy = (w[1] - d[1] * wr + d[1] * wr * RADIAL_FACTOR) * WIND_GAIN
+      const fz = (w[2] - d[2] * wr + d[2] * wr * RADIAL_FACTOR) * WIND_GAIN
+
+      // 弹簧回位 + 阻尼
+      let ax = -STIFFNESS * offset[o] + fx - DAMPING * velocity[o]
+      let ay = -STIFFNESS * offset[o + 1] + fy - DAMPING * velocity[o + 1]
+      let az = -STIFFNESS * offset[o + 2] + fz - DAMPING * velocity[o + 2]
+
+      // 半隐式欧拉
+      let vx = velocity[o] + ax * h
+      let vy = velocity[o + 1] + ay * h
+      let vz = velocity[o + 2] + az * h
+
+      let ox = offset[o] + vx * h
+      let oy = offset[o + 1] + vy * h
+      let oz = offset[o + 2] + vz * h
+
+      // 限幅：超过最大摆幅时按比例缩回并放缓径向速度
+      const mag = Math.hypot(ox, oy, oz)
+      if (mag > MAX_SWAY) {
+        const s = MAX_SWAY / mag
+        ox *= s; oy *= s; oz *= s
+        vx *= 0.85; vy *= 0.85; vz *= 0.85
       }
 
-      for (let j = 1; j < NODES; j++) {
-        const o = (i * NODES + j) * 3
-        const tipBias = j / (NODES - 1)
-
-        // 形状记忆弹簧（高刚度：紧贴静止直线姿态，不弯曲）
-        vel[o] += (rest[o] - pos[o]) * stiff * h
-        vel[o + 1] += (rest[o + 1] - pos[o + 1]) * stiff * h
-        vel[o + 2] += (rest[o + 2] - pos[o + 2]) * stiff * h
-
-        // 弱重力：指向球心，保持贴伏
-        vel[o] -= nx * GRAVITY * h
-        vel[o + 1] -= ny * GRAVITY * h
-        vel[o + 2] -= nz * GRAVITY * h
-
-        // 风扰：仅在发梢轻微叠加，随风力随高度放大
-        vel[o] += w[0] * tipBias * h
-        vel[o + 1] += w[1] * tipBias * h
-        vel[o + 2] += w[2] * tipBias * h
-
-        // 阻尼 + 半隐式积分
-        const d = Math.max(0, 1 - damping * h)
-        vel[o] *= d; vel[o + 1] *= d; vel[o + 2] *= d
-        pos[o] += vel[o] * h
-        pos[o + 1] += vel[o + 1] * h
-        pos[o + 2] += vel[o + 2] * h
-      }
-    }
-
-    projectLength(pos, p.restLen, ITERATIONS, start, end)
-
-    for (let i = start; i < end; i++) {
-      const minR = surfaceR[i] + 0.005
-      for (let j = 1; j < NODES; j++) {
-        clampAboveSurface(pos, (i * NODES + j) * 3, minR)
-      }
+      velocity[o] = vx; velocity[o + 1] = vy; velocity[o + 2] = vz
+      offset[o] = ox; offset[o + 1] = oy; offset[o + 2] = oz
     }
   }
 }
