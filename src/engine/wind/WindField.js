@@ -1,26 +1,27 @@
 // ============================================================================
-// 风场：2 股沿球面游走的气流 + 粒子模拟可视化 + 毛发受风采样
+// 风场：2 股沿球面游走的气流 + 路径流线粒子模拟 + 默认微风 + 毛发受风采样
 // ----------------------------------------------------------------------------
-// 每片风是一条由 PATH_POINTS 个球面方向点组成的完整路径（头部在索引 0），
-// 头部沿切向缓弯前进，剩余点依次后移；速度随双频阵风起伏（非匀速），
-// 曲率半径远大于星球半径（禁止急转）。
-// 可视化改为粒子模拟：每股气流拥有 PARTICLE_PER_STREAM 颗柔和光点粒子，
-// 在球面上被风场向量平流输运 + 切向湍流摆动，带生命周期淡入淡出，
-// 沿路径形成一条真实流动的粒子风带。
-// sample(dir, time, out) 沿两股气流路径采样局部风速（指数衰减），驱动毛发。
+// 每股气流是一条由 PATH_POINTS 个球面方向点组成的完整路径（头部在索引 0）：
+// 头部沿切向缓慢转向前进，路径点依次后移；转向角速度硬限幅、曲率半径
+// 远大于星球半径，从根源上禁止 V 形/锐角急转弯；速度随双频阵风起伏。
+// 粒子沿路径参数 k 单调推进（而非最近点吸附），位置由路径方向与切平面
+// 偏移连续插值得到，流线严格光滑，不会出现折线或 V 形拐点。
+// 默认微风：sample() 在所有球面方向叠加切平面内的环流微风，让整颗星球
+// 表面的毛发始终有轻柔起伏。
 // ============================================================================
 import * as THREE from 'three'
 import { surfaceRadius } from '../../planet/sphereSurface.js'
 
 const RIBBONS = 2
-const PATH_POINTS = 800       // 每股气流的路径采样点数（拉长整片风）
+const PATH_POINTS = 800       // 每股气流的路径采样点数
 const SAMPLE_STEP = 10        // 受风采样时沿路径每 10 个点取一个
 const SPREAD = 0.15           // 受风影响角宽
-const PARTICLE_PER_STREAM = 620
+const PARTICLE_PER_STREAM = 640
 const PARTICLE_ALT_MIN = 0.05 // 粒子离绒毛表面的最低高度
 const PARTICLE_ALT_MAX = 0.26 // 粒子最高高度
-const PARTICLE_LIFE_MIN = 2.2 // 单个粒子寿命范围（秒）
-const PARTICLE_LIFE_MAX = 5.2
+const PARTICLE_ADVANCE = 150  // 粒子沿路径每秒推进的索引数（沿流线的线速度）
+const BREEZE_SPEED = 0.17     // 全球默认微风强度（切向）
+const MAX_TURN_RATE = 0.040   // 气流航向最大转向角速度（rad/s），禁止急转
 
 function randUnit() {
   const z = Math.random() * 2 - 1
@@ -45,24 +46,11 @@ function randomTangent(n) {
   return [t[0] * c + t2[0] * s, t[1] * c + t2[1] * s, t[2] * c + t2[2] * s]
 }
 
-/** 两路切向湍流：让粒子在平流基础上带轻微卷曲的摆动 */
-function turbTangent(dir, p, time, out) {
-  const tx = dir[1] * p.pz - dir[2] * p.py
-  const ty = dir[2] * p.px - dir[0] * p.pz
-  const tz = dir[0] * p.py - dir[1] * p.px
-  const f1 = Math.sin(time * 1.9 + p.phase) * 0.55 + Math.sin(time * 3.7 + p.phase * 2.3) * 0.25
-  const f2 = Math.cos(time * 1.5 + p.phase * 1.4) * 0.45
-  out[0] = tx * f1 + p.qx * f2
-  out[1] = ty * f1 + p.qy * f2
-  out[2] = tz * f1 + p.qz * f2
-}
-
 export class WindField {
   constructor() {
     this.group = new THREE.Group()
     this.ribbons = []
 
-    // 粒子共享属性缓冲
     const total = RIBBONS * PARTICLE_PER_STREAM
     this.pPositions = new Float32Array(total * 3)
     this.pAlphas = new Float32Array(total)
@@ -73,7 +61,7 @@ export class WindField {
         dirs,
         heading: [1, 0, 0],
         speed: 0.62 + Math.random() * 0.28,
-        curSpeed: 0.25,
+        curSpeed: 0.5,
         phase: Math.random() * Math.PI * 2,
         age: 0,
         life: 26 + Math.random() * 18,
@@ -89,41 +77,24 @@ export class WindField {
       this._resetPath(s)
       s.curSpeed = s.speed
 
-      // 初始化粒子：分布在整条路径附近，随机相位/寿命/离面高度
       for (let i = 0; i < PARTICLE_PER_STREAM; i++) {
         const p = {
-          dx: 0, dy: 0, dz: 1,
-          alt: PPTalt(),
-          age: Math.random() * PARTICLE_LIFE_MAX,
-          life: PARTICLE_LIFE_MIN + Math.random() * (PARTICLE_LIFE_MAX - PARTICLE_LIFE_MIN),
+          k: 0,
+          alt: 0,
           phase: Math.random() * Math.PI * 2,
-          wobble: 0.35 + Math.random() * 0.65,
+          wobble: 0.45 + Math.random() * 0.55,
           size: 0.055 + Math.random() * 0.105,
           seed: Math.random() * 100,
-          px: 0, py: 1, pz: 0,
-          qx: 1, qy: 0, qz: 0
+          lat1: 0, lat2: 0
         }
-        // 粒子在路径随机点附近出生（带切向随机偏移）
-        const k = Math.floor(Math.random() * PATH_POINTS)
-        const ox = dirs[k * 3], oy = dirs[k * 3 + 1], oz = dirs[k * 3 + 2]
-        const t = randomTangent([ox, oy, oz])
-        const t2 = randomTangent([ox, oy, oz])
-        const spread = 0.02 + Math.random() * 0.075
-        const s1 = (Math.random() * 2 - 1) * spread
-        const s2 = (Math.random() * 2 - 1) * spread
-        let x = ox + t[0] * s1 + t2[0] * s2
-        let y = oy + t[1] * s1 + t2[1] * s2
-        let z = oz + t[2] * s1 + t2[2] * s2
-        const l = Math.hypot(x, y, z) || 1
-        p.dx = x / l; p.dy = y / l; p.dz = z / l
-        p.px = t[0]; p.py = t[1]; p.pz = t[2]
-        p.qx = t2[0]; p.qy = t2[1]; p.qz = t2[2]
+        this._respawnParticle(s, p)
+        // 初始铺满整条路径，避免启动瞬间只有尾部有粒子
+        p.k = Math.random() * (PATH_POINTS - 2)
         s.particles.push(p)
       }
       this.ribbons.push(s)
     }
 
-    // 粒子几何 + 着色器：柔边圆形光点
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.BufferAttribute(this.pPositions, 3))
     geo.setAttribute('aAlpha', new THREE.BufferAttribute(this.pAlphas, 1))
@@ -194,6 +165,8 @@ export class WindField {
     const d = [d0[0], d0[1], d0[2]]
     const step = (s.speed * 0.675) / (3.3 * 60)
     for (let k = 1; k < PATH_POINTS; k++) {
+      // 反向（尾部方向）铺开：曲率恒为正且平滑变化，整条路径是单侧大弧，
+      // 不会出现曲率反号或尖角（杜绝 V 形转弯）
       const curv = 0.30 + 0.12 * Math.sin(k * 0.02 + s.phase) + 0.05 * Math.sin(k * 0.045 + s.phase * 1.7)
       const ang = step * curv
       const ca = Math.cos(ang), sa = Math.sin(ang)
@@ -214,27 +187,13 @@ export class WindField {
     s.heading[0] = h[0]; s.heading[1] = h[1]; s.heading[2] = h[2]
   }
 
-  /** 把粒子重生到该气流路径附近的随机位置 */
+  /** 粒子在气流尾部重生：k 从接近 PATH_POINTS 处开始，随流线一路推进到头部 */
   _respawnParticle(s, p) {
-    const d = s.dirs
-    const k = Math.floor(Math.random() * PATH_POINTS)
-    const ox = d[k * 3], oy = d[k * 3 + 1], oz = d[k * 3 + 2]
-    const t = randomTangent([ox, oy, oz])
-    const t2 = randomTangent([ox, oy, oz])
-    const spread = 0.02 + Math.random() * 0.075
-    const s1 = (Math.random() * 2 - 1) * spread
-    const s2 = (Math.random() * 2 - 1) * spread
-    let x = ox + t[0] * s1 + t2[0] * s2
-    let y = oy + t[1] * s1 + t2[1] * s2
-    let z = oz + t[2] * s1 + t2[2] * s2
-    const l = Math.hypot(x, y, z) || 1
-    p.dx = x / l; p.dy = y / l; p.dz = z / l
-    p.px = t[0]; p.py = t[1]; p.pz = t[2]
-    p.qx = t2[0]; p.qy = t2[1]; p.qz = t2[2]
-    p.alt = PPTalt()
-    p.life = PARTICLE_LIFE_MIN + Math.random() * (PARTICLE_LIFE_MAX - PARTICLE_LIFE_MIN)
-    p.age = 0
+    p.k = PATH_POINTS * (0.72 + 0.27 * Math.random())
+    p.alt = PARTICLE_ALT_MIN + Math.random() * (PARTICLE_ALT_MAX - PARTICLE_ALT_MIN)
     p.phase = Math.random() * Math.PI * 2
+    p.lat1 = 0.012 + Math.random() * 0.062
+    p.lat2 = 0.012 + Math.random() * 0.062
   }
 
   update(dt, time) {
@@ -252,8 +211,9 @@ export class WindField {
       }
 
       const d = s.dirs
-      // 1) 头部航向缓慢随机游走（大半径缓弯）
-      const turn = Math.sin(time * 0.13 + s.phase) * 0.045 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.018
+      // 1) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
+      let turn = Math.sin(time * 0.13 + s.phase) * 0.028 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.010
+      turn = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, turn))
       const a = turn * h
       const ca = Math.cos(a), sa = Math.sin(a)
       const nx0 = d[0], ny0 = d[1], nz0 = d[2]
@@ -288,52 +248,18 @@ export class WindField {
         d[k * 3 + 2] = d[(k - 1) * 3 + 2]
       }
       d[0] = mx; d[1] = my; d[2] = mz
-    }
 
-    // 用更新后的路径重建受风采样点，再推进粒子
-    this._rebuildSamples()
-
-    for (const s of this.ribbons) {
-      const sd = s.sampleDirs
-      const sh = s.sampleHead
-      const n = s.sampleCount
-      const turbVec = [0, 0, 0]
-      const dirArr = [0, 0, 0]
+      // 4) 粒子沿路径参数推进：路径整体后移 1 点/帧，粒子自身向前推进，
+      //    净效果是粒子贴着流线从尾部平滑流向头部
+      const advance = PARTICLE_ADVANCE * h * (0.55 + 0.75 * mod)
       for (const p of s.particles) {
-        p.age += h
-        if (p.age >= p.life) this._respawnParticle(s, p)
-        // 最近路径采样点：粒子沿该点切向平流，并被轻微拉回中心线，
-        // 于是整股粒子流顺着弯曲路径整体向前流动
-        let best = -2, bestI = 0
-        for (let i = 0; i < n; i++) {
-          const o = i * 3
-          const dot = p.dx * sd[o] + p.dy * sd[o + 1] + p.dz * sd[o + 2]
-          if (dot > best) { best = dot; bestI = i }
-        }
-        const o = bestI * 3
-        const cx = sd[o], cy = sd[o + 1], cz = sd[o + 2]
-        // 粒子相对中心线的切向偏移（投影到切平面）
-        const od = p.dx * cx + p.dy * cy + p.dz * cz
-        let ox = p.dx - cx * od, oy = p.dy - cy * od, oz = p.dz - cz * od
-        // 切向：沿路径前进方向
-        const tx = sh[o], ty = sh[o + 1], tz = sh[o + 2]
-        dirArr[0] = p.dx; dirArr[1] = p.dy; dirArr[2] = p.dz
-        turbTangent(dirArr, p, time, turbVec)
-        const rp = surfaceRadius(dirArr)
-        const kAdv = (h * 0.92) / (rp + 0.15)
-        const flow = s.curSpeed * 2.35
-        const restore = 0.62
-        const vx = tx * flow - ox * restore + turbVec[0] * 0.34 * p.wobble
-        const vy = ty * flow - oy * restore + turbVec[1] * 0.34 * p.wobble
-        const vz = tz * flow - oz * restore + turbVec[2] * 0.34 * p.wobble
-        let x = p.dx + vx * kAdv
-        let y = p.dy + vy * kAdv
-        let z = p.dz + vz * kAdv
-        const l = Math.hypot(x, y, z) || 1
-        p.dx = x / l; p.dy = y / l; p.dz = z / l
+        p.k += 60 * h - advance
+        if (p.k <= 2) this._respawnParticle(s, p)
+        else if (p.k > PATH_POINTS - 1) p.k = PATH_POINTS - 1
       }
     }
 
+    this._rebuildSamples()
     this._writeParticles(time)
   }
 
@@ -370,17 +296,52 @@ export class WindField {
     const pos = this.pPositions
     const alpha = this.pAlphas
     for (const s of this.ribbons) {
+      const d = s.dirs
       const pPos = s.pPos
       let base = s.pBase
       for (let i = 0; i < s.particles.length; i++) {
         const p = s.particles[i]
-        const u = p.age / p.life
-        const fade = Math.pow(Math.max(0, Math.sin(Math.PI * Math.min(1, u))), 0.85)
+        const kk = Math.max(0, Math.min(PATH_POINTS - 1.001, p.k))
+        const i0 = Math.floor(kk)
+        const f = kk - i0
+        const o0 = i0 * 3, o1 = (i0 + 1) * 3
+        // 沿路径方向线性插值并归一化：位置沿流线连续变化，无折线跳变
+        let dx = d[o0] + (d[o1] - d[o0]) * f
+        let dy = d[o0 + 1] + (d[o1 + 1] - d[o0 + 1]) * f
+        let dz = d[o0 + 2] + (d[o1 + 2] - d[o0 + 2]) * f
+        const dl = Math.hypot(dx, dy, dz) || 1
+        dx /= dl; dy /= dl; dz /= dl
+
+        // 切向（沿流线前进方向）
+        const kp = Math.max(0, i0 - 1), kn = Math.min(PATH_POINTS - 1, i0 + 1)
+        let tx = d[kp * 3] - d[kn * 3]
+        let ty = d[kp * 3 + 1] - d[kn * 3 + 1]
+        let tz = d[kp * 3 + 2] - d[kn * 3 + 2]
+        const td = tx * dx + ty * dy + tz * dz
+        tx -= dx * td; ty -= dy * td; tz -= dz * td
+        const tl = Math.hypot(tx, ty, tz) || 1
+        tx /= tl; ty /= tl; tz /= tl
+        // 侧向 = 法线 × 切向
+        const sx = dy * tz - dz * ty
+        const sy = dz * tx - dx * tz
+        const sz = dx * ty - dy * tx
+
+        // 切平面内的柔和摆动偏移
+        const w1 = (p.lat1 + 0.018 * Math.sin(time * 1.6 + p.phase) * p.wobble) * p.wobble
+        const w2 = p.lat2 + 0.016 * Math.cos(time * 1.25 + p.phase * 1.7) * p.wobble
+        let ox = dx + tx * w1 + sx * w2
+        let oy = dy + ty * w1 + sy * w2
+        let oz = dz + tz * w1 + sz * w2
+        const ol = Math.hypot(ox, oy, oz) || 1
+        ox /= ol; oy /= ol; oz /= ol
+
+        const u = Math.max(0, Math.min(1, kk / (PATH_POINTS - 1)))
+        const fade = Math.pow(Math.max(0, Math.sin(Math.PI * u)), 0.85)
         const flick = 0.72 + 0.28 * Math.sin(time * 2.3 + p.seed)
         const a = fade * flick
         const alt = p.alt + 0.025 * Math.sin(time * 1.7 + p.phase)
-        const rr = surfaceRadius([p.dx, p.dy, p.dz]) + alt
-        const px = p.dx * rr, py = p.dy * rr, pz = p.dz * rr
+        const rr = surfaceRadius([ox, oy, oz]) + alt
+        const px = ox * rr, py = oy * rr, pz = oz * rr
         pPos[i * 3] = px; pPos[i * 3 + 1] = py; pPos[i * 3 + 2] = pz
         pos[base * 3] = px; pos[base * 3 + 1] = py; pos[base * 3 + 2] = pz
         alpha[base] = a
@@ -392,16 +353,30 @@ export class WindField {
   }
 
   /**
-   * 采样某球面方向的局部风速向量（局部球面坐标系），写入 out 复用数组。
+   * 采样某球面方向的局部风速向量（切平面坐标），写入 out 复用数组。
+   * 包含全球默认微风 + 两股气流的局地强风。
    * @param {number[]} dir 单位方向
    * @param {number} time 全局时间
    * @param {number[]} out 输出向量
    */
   sample(dir, time, out) {
-    // 缓慢旋转的全局微风
-    let wx = Math.cos(time * 0.21) * 0.10
-    let wy = Math.sin(time * 0.17 + 1.3) * 0.05
-    let wz = Math.sin(time * 0.21) * 0.10
+    const dx = dir[0], dy = dir[1], dz = dir[2]
+    // 默认微风：绕星球自转轴的切向环流，叠加缓慢起伏，保证整颗星球表面
+    // 始终有轻柔的毛发起伏
+    const swirl = BREEZE_SPEED * (0.78 + 0.22 * Math.sin(time * 0.31 + dx * 3.1 + dz * 2.3))
+    // e1 = up × dir（切向，环流方向）
+    let e1x = dz, e1y = 0, e1z = -dx
+    let e1l = Math.hypot(e1x, e1y, e1z)
+    if (e1l < 1e-4) { e1x = 1; e1y = 0; e1z = 0; e1l = 1 }
+    e1x /= e1l; e1y /= e1l; e1z /= e1l
+    // e2 = dir × e1（第二切向，用于轻微摆动分量）
+    const e2x = dy * e1z - dz * e1y
+    const e2y = dz * e1x - dx * e1z
+    const e2z = dx * e1y - dy * e1x
+    const sway = BREEZE_SPEED * 0.35 * Math.sin(time * 0.47 + dx * 4.2 - dz * 3.6 + dy * 2.0)
+    let wx = e1x * swirl + e2x * sway
+    let wy = e1y * swirl + e2y * sway
+    let wz = e1z * swirl + e2z * sway
 
     for (const s of this.ribbons) {
       const sd = s.sampleDirs
@@ -427,8 +402,4 @@ export class WindField {
     this.geo.dispose()
     this.mat.dispose()
   }
-}
-
-function PPTalt() {
-  return PARTICLE_ALT_MIN + Math.random() * (PARTICLE_ALT_MAX - PARTICLE_ALT_MIN)
 }
