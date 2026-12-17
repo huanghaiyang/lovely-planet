@@ -10,9 +10,9 @@
 export const NODES = 4
 
 // 底绒：密实毛毯底层，短、直、几乎不受风，把球面铺满
-export const UNDER_STRANDS = 30000
+export const UNDER_STRANDS = 85000
 // 毛尖：蒲公英式的细长外层绒毛，向外放射并提亮发梢
-export const TIP_STRANDS = 10000
+export const TIP_STRANDS = 15000
 export const STRANDS = UNDER_STRANDS + TIP_STRANDS
 
 // 层标识
@@ -95,7 +95,7 @@ export class HairParticles {
 
       const rx = (Math.random() - 0.5) * 2
       const ry = (Math.random() - 0.5) * 2
-      const tilt = layer === LAYER_UNDER ? 0.20 : 0.38
+      const tilt = layer === LAYER_UNDER ? 0.24 : 0.52
       const dir = [
         n[0] + t1[0] * rx * tilt + t2[0] * ry * tilt,
         n[1] + t1[1] * rx * tilt + t2[1] * ry * tilt,
@@ -107,12 +107,12 @@ export class HairParticles {
       let len, stiffness, windScale
       if (layer === LAYER_UNDER) {
         // 底绒（毛毯层）：极密、短、直、硬，几乎不受风
-        len = 0.020 + Math.random() * 0.014
+        len = 0.020 + Math.random() * 0.016
         stiffness = 70.0
         windScale = 0.03
       } else {
-        // 毛尖（蒲公英绒毛层）：更长、向外放射，仅极轻微摆动
-        len = 0.050 + Math.random() * 0.050
+        // 毛尖（蒲公英绒毛层）：更长、向外放射蓬松，仅极轻微摆动
+        len = 0.070 + Math.random() * 0.075
         stiffness = 46.0
         windScale = 0.14
       }

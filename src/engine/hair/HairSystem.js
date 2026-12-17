@@ -22,6 +22,7 @@ export class HairSystem {
     this.wind = new HairWind()
     this.solver = new HairSolverCore(this.particles, this.wind)
     this.time = 0
+    this._acc = 0
 
     this.particles.seedSurface(surfaceRadius, surfaceColor)
 
@@ -48,7 +49,7 @@ export class HairSystem {
     const material = new THREE.LineBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: isUnder ? 0.9 : 0.62,
+      opacity: isUnder ? 0.92 : 0.58,
       depthWrite: false
     })
 
@@ -66,10 +67,14 @@ export class HairSystem {
 
   update(dt) {
     this.time += dt
-    // 只求解并写回毛尖层；底绒静态
-    this.solver.step(dt, this.time, UNDER_STRANDS, STRANDS)
-    for (const layer of this._layers) {
-      if (!layer.isUnder) this._writePositions(layer)
+    // 只求解并写回毛尖层（30Hz 步进，降低每帧开销）；底绒静态
+    this._acc += dt
+    if (this._acc >= 1 / 30) {
+      this.solver.step(this._acc, this.time, UNDER_STRANDS, STRANDS)
+      this._acc = 0
+      for (const layer of this._layers) {
+        if (!layer.isUnder) this._writePositions(layer)
+      }
     }
   }
 

@@ -19,12 +19,16 @@ export class PlanetScene {
     this.maxDist = 16
     this._activePointers = new Map()
     this._pinchDist = null
+    // 右键旋转状态
+    this._rotating = false
+    this._lastRot = { x: 0, y: 0 }
 
     this._onResize = this._resize.bind(this)
     this._onWheel = this._wheel.bind(this)
     this._onPointerDown = this._pointerDown.bind(this)
     this._onPointerMove = this._pointerMove.bind(this)
     this._onPointerUp = this._pointerUp.bind(this)
+    this._onContextMenu = (e) => e.preventDefault()
   }
 
   async init() {
@@ -62,6 +66,7 @@ export class PlanetScene {
     this.hair.setWind(0.12, 0.04, 0.06)
 
     window.addEventListener('resize', this._onResize)
+    this.canvas.addEventListener('contextmenu', this._onContextMenu)
     this.canvas.addEventListener('wheel', this._onWheel, { passive: false })
     this.canvas.addEventListener('pointerdown', this._onPointerDown)
     this.canvas.addEventListener('pointermove', this._onPointerMove)
@@ -72,6 +77,13 @@ export class PlanetScene {
   }
 
   _pointerDown(e) {
+    if (e.button === 2) {
+      this._rotating = true
+      this._lastRot.x = e.clientX
+      this._lastRot.y = e.clientY
+      this.canvas.setPointerCapture?.(e.pointerId)
+      return
+    }
     this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
   }
 
@@ -89,6 +101,15 @@ export class PlanetScene {
   }
 
   _pointerMove(e) {
+    // 右键拖动：绕目标点轨道旋转相机
+    if (this._rotating) {
+      const dx = e.clientX - this._lastRot.x
+      const dy = e.clientY - this._lastRot.y
+      this._lastRot.x = e.clientX
+      this._lastRot.y = e.clientY
+      this._orbit(dx, dy)
+      return
+    }
     if (!this._activePointers.has(e.pointerId)) return
     this._activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
     if (this._activePointers.size === 2) {
@@ -99,7 +120,22 @@ export class PlanetScene {
     }
   }
 
+  /** 球面轨道旋转：theta 水平拖动，phi 垂直拖动并限制在极区外 */
+  _orbit(dx, dy) {
+    const offset = this.camera.position.clone().sub(this.camTarget)
+    const sph = new THREE.Spherical().setFromVector3(offset)
+    sph.theta -= dx * 0.006
+    sph.phi = Math.min(Math.PI - 0.12, Math.max(0.12, sph.phi - dy * 0.006))
+    offset.setFromSpherical(sph)
+    this.camera.position.copy(this.camTarget).add(offset)
+    this.camera.lookAt(this.camTarget)
+  }
+
   _pointerUp(e) {
+    if (e.button === 2) {
+      this._rotating = false
+      return
+    }
     this._activePointers.delete(e.pointerId)
     if (this._activePointers.size < 2) this._pinchDist = null
   }
@@ -147,6 +183,7 @@ export class PlanetScene {
   dispose() {
     this.renderer.setAnimationLoop(null)
     window.removeEventListener('resize', this._onResize)
+    this.canvas.removeEventListener('contextmenu', this._onContextMenu)
     this.canvas.removeEventListener('wheel', this._onWheel)
     this.canvas.removeEventListener('pointerdown', this._onPointerDown)
     this.canvas.removeEventListener('pointermove', this._onPointerMove)
