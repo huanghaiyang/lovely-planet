@@ -60,8 +60,12 @@ void main() {
 
 // 视锥剔除用的簇包围球半径：簇角半径×最大地形半径 + 最长毛尖 + 最大摆幅
 const CLUSTER_BOUND_R = 0.95
-// 地平线遮挡测试的余量（避免边缘簇被误剔）
-const HORIZON_MARGIN = 0.08
+// 滞回剔除参数：已可见的簇要明显转到背面/移出视锥才剔除（保留 0.14 余弦余量），
+// 新进入的簇要明确面向相机/进入视锥（0.04 余量）才显示，避免星球边缘的簇在
+// 边界来回切换导致边缘毛发忽隐忽现。
+const CULL_KEEP_MARGIN = 0.14
+const CULL_ENTER_MARGIN = 0.04
+const CULL_KEEP_PAD = 0.18
 
 export class HairSystem {
   /**
@@ -193,15 +197,18 @@ export class HairSystem {
       const wy = m[1] * lx + m[4] * ly + m[7] * lz
       const wz = m[2] * lx + m[5] * ly + m[8] * lz
 
-      // 球面地平线：面向相机的球冠才可能可见（背面被星球基底遮挡）
+      const wasVis = vis[c] === 1
+      // 球面地平线：面向相机的球冠才可能可见（背面被星球基底遮挡）。
+      // 带滞回：已可见簇用更宽松的保留阈值，避免边缘簇反复切换。
       const facing = wx * cxw + wy * cyw + wz * czw
-      const horizon = clusterR[c] / camDist - HORIZON_MARGIN
-      if (facing < horizon) { vis[c] = 0; continue }
+      const horizon = clusterR[c] / camDist
+      const bias = wasVis ? CULL_KEEP_MARGIN : CULL_ENTER_MARGIN
+      if (facing < horizon - bias) { vis[c] = 0; continue }
 
-      // 视锥包围球测试
+      // 视锥包围球测试（已可见簇额外加宽包围球，形成进入/退出滞回带）
       const r = clusterR[c]
       sph.center.set(wx * r, wy * r, wz * r)
-      sph.radius = CLUSTER_BOUND_R
+      sph.radius = CLUSTER_BOUND_R + (wasVis ? CULL_KEEP_PAD : 0)
       vis[c] = this._frustum.intersectsSphere(sph) ? 1 : 0
     }
   }

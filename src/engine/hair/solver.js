@@ -17,7 +17,7 @@ export const MAX_BEND = 0.040   // 弯曲模态最大幅值（世界单位）
 
 const STIFFNESS = 26.0          // 偏移模态刚度
 const DAMPING = 5.6             // 偏移模态阻尼
-const WIND_GAIN = 0.78          // 风速 → 偏移加速度增益
+const WIND_GAIN = 0.92          // 风速 → 偏移加速度增益（风带经过处毛发明显摆动）
 
 const BEND_STIFFNESS = 17.0     // 弯曲模态刚度（比偏移软，能拉出弧度）
 const BEND_DAMPING = 4.2        // 弯曲模态阻尼
