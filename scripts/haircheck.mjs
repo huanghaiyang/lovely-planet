@@ -46,7 +46,7 @@ for (const r of wind.ribbons) {
     const dl = Math.hypot(r.dirs[k * 3], r.dirs[k * 3 + 1], r.dirs[k * 3 + 2])
     if (Math.abs(dl - 1) > 1e-4) throw new Error(`风带路径点非单位方向：k=${k} len=${dl}`)
   }
-  if (nanCount(r.pos) > 0) throw new Error('风带网格顶点出现 NaN')
+  if (nanCount(r.pPos) > 0) throw new Error('风粒子位置出现 NaN')
   if (r.sampleCount < 4) throw new Error('风带受风采样点不足')
 }
 const sampleOut = [0, 0, 0]
