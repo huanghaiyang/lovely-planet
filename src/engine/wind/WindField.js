@@ -43,7 +43,24 @@ function randomTangent(n) {
   return [t[0] * c + t2[0] * s, t[1] * c + t2[1] * s, t[2] * c + t2[2] * s]
 }
 
-/** 手绘丝缕风纹贴图：横向柔和气流纹理，上下边缘渐隐，水平可平铺 */
+/** 画一条平直丝缕：两端透明度渐隐到 0，水平方向无缝平铺，无任何波纹起伏 */
+function drawStraightStreak(ctx, W, y, thick, a0, power) {
+  const step = 8
+  ctx.lineWidth = thick
+  ctx.lineCap = 'round'
+  for (let x = 0; x < W; x += step) {
+    const u = (x + step * 0.5) / W
+    const a = a0 * Math.pow(Math.sin(Math.PI * u), power)
+    if (a < 0.004) continue
+    ctx.strokeStyle = `rgba(255,255,255,${a.toFixed(3)})`
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + step, y)
+    ctx.stroke()
+  }
+}
+
+/** 丝缕风纹贴图：平直柔和的气流纹理，上下边缘渐隐，水平可无缝平铺，无波纹 */
 function makeWindCanvas() {
   if (typeof document === 'undefined') return null
   const W = 1024, H = 128
@@ -52,47 +69,20 @@ function makeWindCanvas() {
   const ctx = cv.getContext('2d')
   ctx.clearRect(0, 0, W, H)
 
-  // 一层柔和的丝带底光：密度减半（9 → 5 条），长波平缓无锯齿
+  // 一层柔和的丝带底光：平直宽带，密度减半（5 条）
   for (let i = 0; i < 5; i++) {
-    const y0 = 26 + Math.random() * 76
-    const amp = 4 + Math.random() * 8
-    const phase = Math.random() * Math.PI * 2
-    const thick = 12 + Math.random() * 18
-    ctx.strokeStyle = `rgba(255,255,255,${(0.07 + Math.random() * 0.07).toFixed(3)})`
-    ctx.lineWidth = thick
-    ctx.lineCap = 'round'
-    for (const ox of [-W, 0, W]) {
-      ctx.beginPath()
-      for (let x = 0; x <= W; x += 16) {
-        const ph = (x / W) * Math.PI * 2 + phase
-        const y = y0 + Math.sin(ph) * amp + Math.sin(2 * ph + 1.3) * amp * 0.22
-        if (x === 0) ctx.moveTo(x + ox, y)
-        else ctx.lineTo(x + ox, y)
-      }
-      ctx.stroke()
-    }
+    const y = 24 + Math.random() * 80
+    const thick = 12 + Math.random() * 20
+    const a0 = 0.06 + Math.random() * 0.08
+    drawStraightStreak(ctx, W, y, thick, a0, 0.8)
   }
 
-  // 手绘丝缕：清晰的风纹细线，密度减半（42 → 21 条），整周期正弦保证平铺无缝
+  // 清晰丝缕：平直细线，密度减半（21 条），两端渐隐无缝衔接
   for (let i = 0; i < 21; i++) {
-    const y0 = 14 + Math.random() * 100
-    const amp = 2 + Math.random() * 5
-    const phase = Math.random() * Math.PI * 2
-    const thick = 1 + Math.random() * 2.4
-    const alpha = 0.22 + Math.random() * 0.3
-    ctx.strokeStyle = `rgba(255,255,255,${alpha.toFixed(3)})`
-    ctx.lineWidth = thick
-    ctx.lineCap = 'round'
-    for (const ox of [-W, 0, W]) {
-      ctx.beginPath()
-      for (let x = 0; x <= W; x += 16) {
-        const ph = (x / W) * Math.PI * 2 + phase
-        const y = y0 + Math.sin(ph) * amp + Math.sin(2 * ph + 1.1) * amp * 0.22
-        if (x === 0) ctx.moveTo(x + ox, y)
-        else ctx.lineTo(x + ox, y)
-      }
-      ctx.stroke()
-    }
+    const y = 14 + Math.random() * 100
+    const thick = 0.8 + Math.random() * 2.0
+    const a0 = 0.18 + Math.random() * 0.28
+    drawStraightStreak(ctx, W, y, thick, a0, 1.1)
   }
 
   // 上下边缘渐隐（v 方向），让风片两缘柔和融入背景
@@ -335,7 +325,6 @@ export class WindField {
         const u = k / (PATH_POINTS - 1)
         const taper = Math.pow(Math.sin(Math.PI * u), 0.55)
         const halfW = RIBBON_WIDTH * 0.5 * Math.max(0.02, taper)
-          * (0.85 + 0.15 * Math.sin(time_noise(k, s.widthPhase)))
 
         const rr = surfaceRadius([dx, dy, dz]) + RIBBON_HEIGHT
         const bx = dx * rr, by = dy * rr, bz = dz * rr
@@ -397,9 +386,4 @@ export class WindField {
       s.tex.dispose()
     }
   }
-}
-
-/** 路径宽度的小幅脉动，使用路径索引与相位产生柔和起伏 */
-function time_noise(k, phase) {
-  return k * 0.19 + phase
 }
