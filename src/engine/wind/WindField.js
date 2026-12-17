@@ -20,8 +20,13 @@ const PARTICLE_PER_STREAM = 640
 const PARTICLE_ALT_MIN = 0.05 // 粒子离绒毛表面的最低高度
 const PARTICLE_ALT_MAX = 0.26 // 粒子最高高度
 const PARTICLE_ADVANCE = 150  // 粒子沿路径每秒推进的索引数（沿流线的线速度）
-const BREEZE_SPEED = 0.17     // 全球默认微风强度（切向）
+const BREEZE_SPEED = 0.34     // 全球默认微风强度（切向，已 ×2）
 const MAX_TURN_RATE = 0.040   // 气流航向最大转向角速度（rad/s），禁止急转
+const MAX_SURFACE_RADIUS = 3.0 + 0.46 + 0.03 // 星球隆起最大半径 + 安全余量（禁止闯入星球内部）
+const SEP_START = 0.85        // 两股气流开始互相避让的角距（rad）
+const SEP_RESET = 0.26        // 角距小于此值时强制重置其中一股气流（禁止交会）
+const SEP_SPAWN = 1.05        // 新生气流与另一股气流路径的最小角距（rad）
+const LATERAL_MAX = 0.124     // 粒子横向散布最大角偏移（宽度 ×2）
 
 function randUnit() {
   const z = Math.random() * 2 - 1
@@ -149,6 +154,24 @@ export class WindField {
     return arr
   }
 
+  /** 到其它气流路径采样点的最小角距（余弦值越大越近）；返回最大余弦 */
+  _closestToOthers(s, dir, exclude) {
+    let worst = -1
+    for (const o of this.ribbons) {
+      if (o === s || o === exclude) continue
+      const sd = o.sampleDirs
+      const n = o.sampleCount
+      for (let i = 0; i < n; i++) {
+        const k = i * 3
+        // 路径加密相邻点取跳采样，快速估计距离
+        if (i % 2 !== 0 && n > 24) continue
+        const dot = dir[0] * sd[k] + dir[1] * sd[k + 1] + dir[2] * sd[k + 2]
+        if (dot > worst) worst = dot
+      }
+    }
+    return worst
+  }
+
   /** 初始化/重生一股气流的路径：从随机位置开始，沿切向回溯铺出一整条平缓长弧 */
   _resetPath(s) {
     let d0
@@ -157,7 +180,15 @@ export class WindField {
       d0 = [s.initDir[0] / l, s.initDir[1] / l, s.initDir[2] / l]
       s.initDir = null
     } else {
-      d0 = randUnit()
+      // 随机挑选与另一股气流路径保持足够角距的出生点，杜绝两股气流交会
+      let best = null, bestDot = 2
+      for (let t = 0; t < 32; t++) {
+        const cand = randUnit()
+        const dot = this._closestToOthers(s, cand, null)
+        if (dot < bestDot) { bestDot = dot; best = cand }
+        if (dot < Math.cos(SEP_SPAWN)) break
+      }
+      d0 = best || randUnit()
     }
     const h0 = randomTangent(d0)
     s.dirs[0] = d0[0]; s.dirs[1] = d0[1]; s.dirs[2] = d0[2]
@@ -192,8 +223,8 @@ export class WindField {
     p.k = PATH_POINTS * (0.72 + 0.27 * Math.random())
     p.alt = PARTICLE_ALT_MIN + Math.random() * (PARTICLE_ALT_MAX - PARTICLE_ALT_MIN)
     p.phase = Math.random() * Math.PI * 2
-    p.lat1 = 0.012 + Math.random() * 0.062
-    p.lat2 = 0.012 + Math.random() * 0.062
+    p.lat1 = 0.024 + Math.random() * LATERAL_MAX
+    p.lat2 = 0.024 + Math.random() * LATERAL_MAX
   }
 
   update(dt, time) {
@@ -211,12 +242,61 @@ export class WindField {
       }
 
       const d = s.dirs
-      // 1) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
+      const nx0 = d[0], ny0 = d[1], nz0 = d[2]
+
+      // 1) 与另一股气流的避让：找最近采样点，若角距过近则朝远离方向转向；
+      //    极近时整股气流重置到远离对方的位置（禁止交会）
+      let avoidTurn = 0
+      let minDot = -1
+      for (const o of this.ribbons) {
+        if (o === s) continue
+        const sd = o.sampleDirs
+        const n = o.sampleCount
+        let best = -2, bestI = -1
+        for (let i = 0; i < n; i++) {
+          const k = i * 3
+          const dot = nx0 * sd[k] + ny0 * sd[k + 1] + nz0 * sd[k + 2]
+          if (dot > best) { best = dot; bestI = i }
+        }
+        if (bestI < 0) continue
+        if (best > minDot) minDot = best
+        if (best > Math.cos(SEP_START)) {
+          const k = bestI * 3
+          const px = sd[k], py = sd[k + 1], pz = sd[k + 2]
+          // 从对方指向自己的切向排斥方向
+          const dotp = nx0 * px + ny0 * py + nz0 * pz
+          let ax = nx0 - px * dotp, ay = ny0 - py * dotp, az = nz0 - pz * dotp
+          const ad = ax * nx0 + ay * ny0 + az * nz0
+          ax -= nx0 * ad; ay -= ny0 * ad; az -= nz0 * ad
+          const al = Math.hypot(ax, ay, az)
+          if (al > 1e-6) {
+            ax /= al; ay /= al; az /= al
+            const c = s.heading[0] * ax + s.heading[1] * ay + s.heading[2] * az
+            const sx = ny0 * s.heading[2] - nz0 * s.heading[1]
+            const sy = nz0 * s.heading[0] - nx0 * s.heading[2]
+            const sz = nx0 * s.heading[1] - ny0 * s.heading[0]
+            const ang = Math.atan2(s.heading[0] * sx + s.heading[1] * sy + s.heading[2] * sz, c)
+            const urgency = Math.min(1.6, (SEP_START - Math.acos(Math.min(1, Math.max(-1, best)))) / SEP_START + 0.3)
+            avoidTurn += ang * 1.2 * urgency
+          }
+        }
+      }
+      // 距离近到阈值以下：直接重置该气流到远端，彻底避免交会
+      if (minDot > Math.cos(SEP_RESET)) {
+        s.age = 0
+        s.life = 26 + Math.random() * 18
+        this._resetPath(s)
+        s.curSpeed = s.speed
+        for (const p of s.particles) p.k = Math.random() * (PATH_POINTS - 2)
+        continue
+      }
+
+      // 1b) 头部航向缓慢游走：带硬限幅的转向角速度，只走大半径缓弯
       let turn = Math.sin(time * 0.13 + s.phase) * 0.028 + Math.sin(time * 0.27 + s.phase * 1.7) * 0.010
-      turn = Math.max(-MAX_TURN_RATE, Math.min(MAX_TURN_RATE, turn))
+      turn += Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, avoidTurn))
+      turn = Math.max(-MAX_TURN_RATE * 1.5, Math.min(MAX_TURN_RATE * 1.5, turn))
       const a = turn * h
       const ca = Math.cos(a), sa = Math.sin(a)
-      const nx0 = d[0], ny0 = d[1], nz0 = d[2]
       const cx = ny0 * s.heading[2] - nz0 * s.heading[1]
       const cy = nz0 * s.heading[0] - nx0 * s.heading[2]
       const cz = nx0 * s.heading[1] - ny0 * s.heading[0]
@@ -326,9 +406,9 @@ export class WindField {
         const sy = dz * tx - dx * tz
         const sz = dx * ty - dy * tx
 
-        // 切平面内的柔和摆动偏移
-        const w1 = (p.lat1 + 0.018 * Math.sin(time * 1.6 + p.phase) * p.wobble) * p.wobble
-        const w2 = p.lat2 + 0.016 * Math.cos(time * 1.25 + p.phase * 1.7) * p.wobble
+        // 切平面内的柔和摆动偏移（幅度随宽度同步 ×2）
+        const w1 = (p.lat1 + 0.036 * Math.sin(time * 1.6 + p.phase) * p.wobble) * p.wobble
+        const w2 = p.lat2 + 0.032 * Math.cos(time * 1.25 + p.phase * 1.7) * p.wobble
         let ox = dx + tx * w1 + sx * w2
         let oy = dy + ty * w1 + sy * w2
         let oz = dz + tz * w1 + sz * w2
@@ -340,7 +420,9 @@ export class WindField {
         const flick = 0.72 + 0.28 * Math.sin(time * 2.3 + p.seed)
         const a = fade * flick
         const alt = p.alt + 0.025 * Math.sin(time * 1.7 + p.phase)
-        const rr = surfaceRadius([ox, oy, oz]) + alt
+        // 严格在星球外表之上：取（局部表面 + 高度）与（隆起最大半径 + 高度）的较大值，
+        // 保证不规则山丘处粒子也绝不闯入星球模型内部
+        const rr = Math.max(surfaceRadius([ox, oy, oz]), MAX_SURFACE_RADIUS) + alt
         const px = ox * rr, py = oy * rr, pz = oz * rr
         pPos[i * 3] = px; pPos[i * 3 + 1] = py; pPos[i * 3 + 2] = pz
         pos[base * 3] = px; pos[base * 3 + 1] = py; pos[base * 3 + 2] = pz
